@@ -1,45 +1,32 @@
-// Package gateway forwards each request to a service by its first path
-// segment: with route s3, "/s3/b/k" goes to that service as "/b/k".
+// Package gateway is the entry point to one service. For each request it
+// starts the service, forwards the request, and stops the service after the
+// response.
 package gateway
 
 import (
-	"fmt"
+	"context"
 	"log/slog"
-	"net"
 	"net/http"
-	"net/url"
-	"strings"
 )
 
-// Gateway is the http.Handler in front of all services.
-type Gateway struct {
-	proxies map[string]http.Handler // read-only after New
-}
+// StartFunc starts the named service and returns its address and a func that stops it.
+type StartFunc func(ctx context.Context, name string) (addr string, stop func(), err error)
 
-// New returns a Gateway that sends each route name to its host:port.
-func New(routes map[string]string, log *slog.Logger) (*Gateway, error) {
-	g := &Gateway{proxies: make(map[string]http.Handler, len(routes))}
-	for name, addr := range routes {
-		// ServeHTTP compares the escaped path, so a name with special characters never matches.
-		if name == "" || url.PathEscape(name) != name {
-			return nil, fmt.Errorf("route name %q: use one path segment with no special characters", name)
+// New returns the http.Handler in front of the named service.
+func New(name string, start StartFunc, log *slog.Logger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log := log.With("service", name, "method", r.Method, "path", r.URL.Path)
+		addr, stop, err := start(r.Context(), name)
+		if err != nil {
+			log.Error("starting service failed", "err", err)
+			http.Error(w, "service "+name+" did not start", http.StatusBadGateway)
+			return
 		}
-		if _, _, err := net.SplitHostPort(addr); err != nil {
-			return nil, fmt.Errorf("route %s: %w", name, err)
-		}
-		g.proxies[name] = newProxy(name, addr, log)
-	}
-	return g, nil
-}
-
-// ServeHTTP uses the escaped path, so "/s3%2Fx" does not match route s3.
-// It does not use http.ServeMux, which redirects paths such as "/s3/a//b".
-func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	name, _, _ := strings.Cut(strings.TrimPrefix(r.URL.EscapedPath(), "/"), "/")
-	p, ok := g.proxies[name]
-	if !ok {
-		http.Error(w, "no service has this path", http.StatusNotFound)
-		return
-	}
-	p.ServeHTTP(w, r)
+		log.Info("service started", "addr", addr)
+		defer func() {
+			stop()
+			log.Info("service stopped")
+		}()
+		newProxy(name, addr, log).ServeHTTP(w, r)
+	})
 }

@@ -1,19 +1,17 @@
-// Command gateway is the entry point to myaws. Give it one -route for each
-// running service: go run ./cmd/gateway -route s3=127.0.0.1:9001
-
+// Command gateway is the entry point to myaws. It listens on the port of each
+// service below. For each request it starts cmd/<name>d, forwards the request,
+// and stops the service after the response: go run ./cmd/gateway
 package main
 
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -28,38 +26,36 @@ func main() {
 }
 
 func run() error {
-	addr := flag.String("addr", "127.0.0.1:8080", "listen address; keep it on loopback, because the gateway has no auth")
-	routes := map[string]string{}
-	flag.Func("route", "a service as `name=host:port`; give one for each service", func(s string) error {
-		name, target, ok := strings.Cut(s, "=")
-		if !ok {
-			return errors.New("want name=host:port")
-		}
-		if _, dup := routes[name]; dup {
-			return fmt.Errorf("route %q is given twice", name)
-		}
-		routes[name] = target
-		return nil
-	})
-	flag.Parse()
-
-	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	g, err := gateway.New(routes, log)
-	if err != nil {
-		return err
+	// Keep these on loopback, because the gateway has no auth.
+	services := map[string]string{
+		"s3": "127.0.0.1:9001",
 	}
-
-	ln, err := net.Listen("tcp", *addr)
-	if err != nil {
-		return fmt.Errorf("listening on %s: %w", *addr, err)
-	}
-	srv := &http.Server{Handler: g, ReadHeaderTimeout: 10 * time.Second}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- srv.Serve(ln) }()
-	log.Info("gateway listening", "addr", ln.Addr(), "routes", routes)
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	log.Info("gateway starting")
+	dir, err := os.MkdirTemp("", "myaws-")
+	if err != nil {
+		return fmt.Errorf("making the build directory: %w", err)
+	}
+	defer os.RemoveAll(dir)
+
+	serveErr := make(chan error, len(services))
+	var servers []*http.Server
+	for name, addr := range services {
+		if err := gateway.Build(ctx, dir, name); err != nil {
+			return err
+		}
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			return fmt.Errorf("listening on %s for %s: %w", addr, name, err)
+		}
+		srv := &http.Server{Handler: gateway.New(name, gateway.Exec(dir), log), ReadHeaderTimeout: 10 * time.Second}
+		servers = append(servers, srv)
+		go func() { serveErr <- srv.Serve(ln) }()
+		log.Info("gateway listening", "service", name, "addr", ln.Addr())
+	}
 
 	select {
 	case err = <-serveErr:
@@ -69,5 +65,8 @@ func run() error {
 	log.Info("gateway stopping")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	return errors.Join(err, srv.Shutdown(shutdownCtx))
+	for _, srv := range servers {
+		err = errors.Join(err, srv.Shutdown(shutdownCtx))
+	}
+	return err
 }

@@ -1,0 +1,143 @@
+package s3
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"testing/iotest"
+)
+
+func files(t *testing.T, dir string) []string {
+	t.Helper()
+	var out []string
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err == nil && d.Type().IsRegular() {
+			out = append(out, p)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func putBlob(t *testing.T, b blobStore, data string) tempBlob {
+	t.Helper()
+	tb, err := b.write(t.Context(), strings.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.place(t.Context(), tb); err != nil {
+		t.Fatal(err)
+	}
+	return tb
+}
+
+func TestBlobWriteAndPlace(t *testing.T) {
+	tests := []struct {
+		name string
+		data []byte
+	}{
+		{"empty", nil},
+		{"small", []byte("hello")},
+		{"many chunks", bytes.Repeat([]byte("abc"), 1<<20)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := blobStore{dir: t.TempDir()}
+			tb, err := b.write(t.Context(), bytes.NewReader(tt.data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			sha, md := sha256.Sum256(tt.data), md5.Sum(tt.data)
+			if tb.hash != hex.EncodeToString(sha[:]) || !bytes.Equal(tb.md5, md[:]) || tb.size != int64(len(tt.data)) {
+				t.Fatalf("got %s %x %d, want %x %x %d", tb.hash, tb.md5, tb.size, sha, md, len(tt.data))
+			}
+			if err := b.place(t.Context(), tb); err != nil {
+				t.Fatal(err)
+			}
+			if got := files(t, b.dir); len(got) != 1 || filepath.Base(got[0]) != tb.hash {
+				t.Fatalf("got files %v, want one blob named %s", got, tb.hash)
+			}
+			f, err := b.open(t.Context(), tb.hash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if got, err := io.ReadAll(f); err != nil || !bytes.Equal(got, tt.data) {
+				t.Fatalf("read back %d bytes (%v), want %d", len(got), err, len(tt.data))
+			}
+		})
+	}
+}
+
+func TestBlobSameBytesStoredOnce(t *testing.T) {
+	b := blobStore{dir: t.TempDir()}
+	putBlob(t, b, "hello")
+	putBlob(t, b, "hello")
+	if got := files(t, b.dir); len(got) != 1 {
+		t.Fatalf("got files %v, want one blob", got)
+	}
+}
+
+func TestBlobPlaceReplacesDamagedBlob(t *testing.T) {
+	b := blobStore{dir: t.TempDir()}
+	tb := putBlob(t, b, "hello")
+	if err := os.Truncate(b.path(tb.hash), 2); err != nil {
+		t.Fatal(err)
+	}
+	putBlob(t, b, "hello")
+	if got, err := os.ReadFile(b.path(tb.hash)); err != nil || string(got) != "hello" {
+		t.Fatalf("got %q (%v), want hello", got, err)
+	}
+}
+
+func TestBlobFailureLeavesNoFiles(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	t.Run("reader fails halfway", func(t *testing.T) {
+		b := blobStore{dir: t.TempDir()}
+		r := io.MultiReader(strings.NewReader("half"), iotest.ErrReader(errors.New("connection lost")))
+		if _, err := b.write(t.Context(), r); err == nil {
+			t.Fatal("write succeeded")
+		}
+		if got := files(t, b.dir); len(got) != 0 {
+			t.Fatalf("files left: %v", got)
+		}
+	})
+	t.Run("write canceled", func(t *testing.T) {
+		b := blobStore{dir: t.TempDir()}
+		if _, err := b.write(canceled, strings.NewReader("hello")); err == nil {
+			t.Fatal("write succeeded")
+		}
+		if got := files(t, b.dir); len(got) != 0 {
+			t.Fatalf("files left: %v", got)
+		}
+	})
+	t.Run("place canceled", func(t *testing.T) {
+		b := blobStore{dir: t.TempDir()}
+		tb, err := b.write(t.Context(), strings.NewReader("hello"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.place(canceled, tb); err == nil {
+			t.Fatal("place succeeded")
+		}
+		if got := files(t, b.dir); len(got) != 0 {
+			t.Fatalf("files left: %v", got)
+		}
+	})
+}

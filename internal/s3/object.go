@@ -33,8 +33,6 @@ type objectRow struct {
 	Modified time.Time         `json:"modified"`
 }
 
-func objectKey(bucket, key string) []byte { return []byte(bucket + "/" + key) }
-
 func (s *service) putObject(w http.ResponseWriter, r *http.Request, bucket, key string) error {
 	ctx := r.Context()
 	if err := checkKey(key); err != nil {
@@ -121,10 +119,7 @@ func (s *service) getObject(w http.ResponseWriter, r *http.Request, bucket, key 
 		if !bucketExists(tx, bucket) {
 			return errNoSuchBucket
 		}
-		var v []byte
-		if t := tx.Bucket(tableObjects); t != nil {
-			v = t.Get(objectKey(bucket, key))
-		}
+		v := tx.Bucket(tableObjects).Get(objectKey(bucket, key))
 		if v == nil {
 			return errNoSuchKey
 		}

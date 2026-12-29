@@ -62,17 +62,12 @@ func (s *service) createBucket(w http.ResponseWriter, r *http.Request, name stri
 }
 
 func (s *service) headBucket(r *http.Request, name string) error {
-	var ok bool
-	if err := s.meta.view(r.Context(), func(tx *bolt.Tx) error {
-		ok = bucketExists(tx, name)
+	return s.meta.view(r.Context(), func(tx *bolt.Tx) error {
+		if !bucketExists(tx, name) {
+			return errNoSuchBucket
+		}
 		return nil
-	}); err != nil {
-		return err
-	}
-	if !ok {
-		return errNoSuchBucket
-	}
-	return nil
+	})
 }
 
 func (s *service) deleteBucket(w http.ResponseWriter, r *http.Request, name string) error {

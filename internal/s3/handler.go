@@ -39,6 +39,8 @@ func (s *service) serve(w http.ResponseWriter, r *http.Request) error {
 	switch {
 	case err != nil:
 		return errInvalidURI
+	case bucket != "" && key == "" && r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2":
+		return s.listObjects(w, r, bucket)
 	case r.URL.RawQuery != "":
 		return errNotImplemented // no subresource exists yet, so "PUT /b?acl" cannot create a bucket
 	case bucket == "":
@@ -54,7 +56,7 @@ func (s *service) serve(w http.ResponseWriter, r *http.Request) error {
 		case http.MethodDelete:
 			return s.deleteBucket(w, r, bucket)
 		case http.MethodGet:
-			return errNotImplemented
+			return errNotImplemented // ListObjects V1; V2 needs ?list-type=2
 		}
 	default:
 		switch r.Method {

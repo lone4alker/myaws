@@ -47,6 +47,9 @@ func runSteps(t *testing.T, h http.Handler, steps []step) {
 			if rec.Code != st.wantStatus {
 				t.Fatalf("got %d %s, want %d", rec.Code, rec.Body, st.wantStatus)
 			}
+			if st.method == http.MethodHead && rec.Body.Len() != 0 {
+				t.Fatalf("HEAD has a body: %s", rec.Body)
+			}
 			if st.wantCode == "" {
 				return
 			}

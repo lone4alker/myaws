@@ -17,6 +17,9 @@ var (
 	tables       = [][]byte{tableBuckets, tableObjects}
 )
 
+// objectKey is the row key in tableObjects; a bucket name has no "/", so the split is unique.
+func objectKey(bucket, key string) []byte { return []byte(bucket + "/" + key) }
+
 // meta is the index. It opens bbolt for one transaction only, so the s3d
 // processes of concurrent requests take turns on its file lock.
 type meta struct {

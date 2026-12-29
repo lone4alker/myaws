@@ -11,48 +11,24 @@ import (
 )
 
 func do(h http.Handler, method, path string) *httptest.ResponseRecorder {
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
-	return rec
+	return send(h, httptest.NewRequest(method, path, nil))
 }
 
 func TestBuckets(t *testing.T) {
 	h := New(t.TempDir(), slog.New(slog.DiscardHandler))
-	steps := []struct {
-		name, method, path string
-		wantStatus         int
-		wantCode           string
-	}{
-		{"head on a new database", "HEAD", "/photos", 404, ""},
-		{"create", "PUT", "/photos", 200, ""},
-		{"create again", "PUT", "/photos", 409, "BucketAlreadyOwnedByYou"},
-		{"bad name", "PUT", "/Bad_Name", 400, "InvalidBucketName"},
-		{"head", "HEAD", "/photos", 200, ""},
-		{"delete missing", "DELETE", "/nope", 404, "NoSuchBucket"},
-		{"method not allowed", "POST", "/", 405, "MethodNotAllowed"},
-		{"subresource", "PUT", "/books?acl", 501, "NotImplemented"},
-		{"delete", "DELETE", "/photos", 204, ""},
-		{"head after delete", "HEAD", "/photos", 404, ""},
-		{"create after delete", "PUT", "/photos", 200, ""},
-	}
-	for _, st := range steps {
-		t.Run(st.name, func(t *testing.T) {
-			rec := do(h, st.method, st.path)
-			if rec.Code != st.wantStatus {
-				t.Fatalf("got %d %s, want %d", rec.Code, rec.Body, st.wantStatus)
-			}
-			if st.method == "HEAD" && rec.Body.Len() != 0 {
-				t.Fatalf("HEAD has a body: %s", rec.Body)
-			}
-			if st.wantCode == "" {
-				return
-			}
-			var e errorBody
-			if err := xml.Unmarshal(rec.Body.Bytes(), &e); err != nil || e.Code != st.wantCode {
-				t.Fatalf("got code %q (%v), want %q", e.Code, err, st.wantCode)
-			}
-		})
-	}
+	runSteps(t, h, []step{
+		{"head on a new database", "HEAD", "/photos", "", 404, ""},
+		{"create", "PUT", "/photos", "", 200, ""},
+		{"create again", "PUT", "/photos", "", 409, "BucketAlreadyOwnedByYou"},
+		{"bad name", "PUT", "/Bad_Name", "", 400, "InvalidBucketName"},
+		{"head", "HEAD", "/photos", "", 200, ""},
+		{"delete missing", "DELETE", "/nope", "", 404, "NoSuchBucket"},
+		{"method not allowed", "POST", "/", "", 405, "MethodNotAllowed"},
+		{"subresource", "PUT", "/books?acl", "", 501, "NotImplemented"},
+		{"delete", "DELETE", "/photos", "", 204, ""},
+		{"head after delete", "HEAD", "/photos", "", 404, ""},
+		{"create after delete", "PUT", "/photos", "", 200, ""},
+	})
 }
 
 func TestDeleteBucketNotEmpty(t *testing.T) {

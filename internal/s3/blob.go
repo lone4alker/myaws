@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"time"
 )
 
 // blobStore names each file by its sha256; tmp/ is beside blobs/ so a rename stays atomic.
@@ -23,6 +24,7 @@ type tempBlob struct {
 	size int64
 }
 
+// remove is best effort: removeStale deletes what a failed remove leaves.
 func (t tempBlob) remove() { os.Remove(t.path) }
 
 func (b blobStore) path(hash string) string {
@@ -54,19 +56,14 @@ func (b blobStore) write(ctx context.Context, r io.Reader) (tempBlob, error) {
 	return tempBlob{path: f.Name(), hash: hex.EncodeToString(sha.Sum(nil)), md5: md.Sum(nil), size: n}, nil
 }
 
-// place moves t into blobs/, or deletes it when the blob exists; on error it deletes t.
-func (b blobStore) place(ctx context.Context, t tempBlob) (err error) {
-	defer func() {
-		if err != nil {
-			os.Remove(t.path)
-		}
-	}()
+// place moves t into blobs/. It never deletes t: the caller does, so a failed delete cannot fail a PUT.
+func (b blobStore) place(ctx context.Context, t tempBlob) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	final := b.path(t.hash)
 	if fi, err := os.Stat(final); err == nil && fi.Size() == t.size {
-		return os.Remove(t.path) // already stored; a wrong size means damage, so replace it
+		return nil // already stored; a wrong size means damage, so replace it
 	}
 	shard := filepath.Dir(final)
 	if err := os.MkdirAll(shard, 0o755); err != nil {
@@ -76,6 +73,19 @@ func (b blobStore) place(ctx context.Context, t tempBlob) (err error) {
 		return fmt.Errorf("placing blob %s: %w", t.hash, err)
 	}
 	return errors.Join(syncDir(shard), syncDir(filepath.Dir(shard)))
+}
+
+func (b blobStore) remove(hash string) error { return os.Remove(b.path(hash)) }
+
+// removeStale deletes temp files that no write touched for maxAge: a crash or a failed remove left them.
+func (b blobStore) removeStale(maxAge time.Duration) {
+	dir := filepath.Join(b.dir, "tmp")
+	entries, _ := os.ReadDir(dir) // best effort: the next s3d start tries again
+	for _, e := range entries {
+		if fi, err := e.Info(); err == nil && time.Since(fi.ModTime()) > maxAge {
+			os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
 }
 
 func (b blobStore) open(ctx context.Context, hash string) (*os.File, error) {

@@ -2,6 +2,8 @@ package s3
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
@@ -9,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"strings"
 	"time"
@@ -71,14 +74,12 @@ func (s *service) putObject(w http.ResponseWriter, r *http.Request, bucket, key 
 		return errBadDigest
 	}
 	row := objectRow{Blob: tb.hash, Size: tb.size, ETag: hex.EncodeToString(tb.md5),
-		Type: r.Header.Get("Content-Type"), Meta: meta, Modified: time.Now().UTC()}
-	if row.Type == "" {
-		row.Type = defaultType
-	}
+		Type: cmp.Or(r.Header.Get("Content-Type"), defaultType), Meta: meta, Modified: time.Now().UTC()}
 	v, err := json.Marshal(row)
 	if err != nil {
 		return err
 	}
+	var freed bool
 	err = s.meta.update(ctx, func(tx *bolt.Tx) error {
 		if !bucketExists(tx, bucket) { // a DeleteBucket can win while the body arrives
 			return errNoSuchBucket
@@ -86,11 +87,21 @@ func (s *service) putObject(w http.ResponseWriter, r *http.Request, bucket, key 
 		if err := s.blobs.place(ctx, tb); err != nil {
 			return err
 		}
-		// shortcut: an overwrite leaves the old blob on disk; phase 7 counts references and frees it.
-		return tx.Bucket(tableObjects).Put(objectKey(bucket, key), v)
+		if err := addRef(tx, tb.hash); err != nil { // before release: an overwrite with the same bytes queues nothing
+			return err
+		}
+		k := objectKey(bucket, key)
+		var err error
+		if freed, err = release(tx, k); err != nil {
+			return err
+		}
+		return tx.Bucket(tableObjects).Put(k, v)
 	})
 	if err != nil {
 		return err
+	}
+	if freed {
+		s.collect(ctx)
 	}
 	w.Header().Set("ETag", `"`+row.ETag+`"`)
 	return nil
@@ -98,15 +109,23 @@ func (s *service) putObject(w http.ResponseWriter, r *http.Request, bucket, key 
 
 // deleteObject returns 204 also for a missing key, as S3 does.
 func (s *service) deleteObject(w http.ResponseWriter, r *http.Request, bucket, key string) error {
+	var freed bool
 	err := s.meta.update(r.Context(), func(tx *bolt.Tx) error {
 		if !bucketExists(tx, bucket) {
 			return errNoSuchBucket
 		}
-		// shortcut: the blob stays on disk; phase 7 counts references and frees it.
-		return tx.Bucket(tableObjects).Delete(objectKey(bucket, key))
+		k := objectKey(bucket, key)
+		var err error
+		if freed, err = release(tx, k); err != nil {
+			return err
+		}
+		return tx.Bucket(tableObjects).Delete(k)
 	})
 	if err != nil {
 		return err
+	}
+	if freed {
+		s.collect(r.Context())
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
@@ -114,21 +133,17 @@ func (s *service) deleteObject(w http.ResponseWriter, r *http.Request, bucket, k
 
 // getObject serves GET and HEAD; http.ServeContent handles Range and the conditional headers.
 func (s *service) getObject(w http.ResponseWriter, r *http.Request, bucket, key string) error {
-	var row objectRow
-	err := s.meta.view(r.Context(), func(tx *bolt.Tx) error {
-		if !bucketExists(tx, bucket) {
-			return errNoSuchBucket
-		}
-		v := tx.Bucket(tableObjects).Get(objectKey(bucket, key))
-		if v == nil {
-			return errNoSuchKey
-		}
-		return json.Unmarshal(v, &row)
-	})
+	row, err := s.readRow(r.Context(), bucket, key)
 	if err != nil {
 		return err
 	}
 	f, err := s.blobs.open(r.Context(), row.Blob)
+	if errors.Is(err, fs.ErrNotExist) { // a DELETE or an overwrite freed the blob after the read
+		if row, err = s.readRow(r.Context(), bucket, key); err != nil {
+			return err // NoSuchKey: the DELETE won
+		}
+		f, err = s.blobs.open(r.Context(), row.Blob)
+	}
 	if err != nil {
 		return fmt.Errorf("opening the blob of %s/%s: %w", bucket, key, err)
 	}
@@ -147,6 +162,21 @@ func (s *service) getObject(w http.ResponseWriter, r *http.Request, bucket, key 
 	return nil
 }
 
+func (s *service) readRow(ctx context.Context, bucket, key string) (objectRow, error) {
+	var row objectRow
+	err := s.meta.view(ctx, func(tx *bolt.Tx) error {
+		if !bucketExists(tx, bucket) {
+			return errNoSuchBucket
+		}
+		v := tx.Bucket(tableObjects).Get(objectKey(bucket, key))
+		if v == nil {
+			return errNoSuchKey
+		}
+		return json.Unmarshal(v, &row)
+	})
+	return row, err
+}
+
 // contentMD5 decodes the base64 Content-MD5 header; nil means no header.
 func contentMD5(h http.Header) ([]byte, error) {
 	v := h.Get("Content-MD5")
@@ -162,7 +192,7 @@ func contentMD5(h http.Header) ([]byte, error) {
 
 // userMeta reads the x-amz-meta-* headers; S3 keeps their names in lowercase.
 func userMeta(h http.Header) (map[string]string, error) {
-	var m map[string]string
+	m := make(map[string]string)
 	size := 0
 	for k, vs := range h {
 		name, ok := strings.CutPrefix(strings.ToLower(k), metaPrefix)
@@ -171,9 +201,6 @@ func userMeta(h http.Header) (map[string]string, error) {
 		}
 		v := strings.Join(vs, ",")
 		size += len(name) + len(v)
-		if m == nil {
-			m = make(map[string]string)
-		}
 		m[name] = v
 	}
 	if size > maxMetaSize {

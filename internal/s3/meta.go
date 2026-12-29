@@ -14,7 +14,9 @@ import (
 var (
 	tableBuckets = []byte("buckets")
 	tableObjects = []byte("objects")
-	tables       = [][]byte{tableBuckets, tableObjects}
+	tableRefs    = []byte("refs") // blob hash → count of rows that use it
+	tableGC      = []byte("gc")   // blob hashes at count 0, waiting for collect
+	tables       = [][]byte{tableBuckets, tableObjects, tableRefs, tableGC}
 )
 
 // objectKey is the row key in tableObjects; a bucket name has no "/", so the split is unique.

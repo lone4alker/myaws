@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 )
 
 func files(t *testing.T, dir string) []string {
@@ -40,6 +41,7 @@ func putBlob(t *testing.T, b blobStore, data string) tempBlob {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tb.remove() // the caller owns the temp file, as in putObject
 	if err := b.place(t.Context(), tb); err != nil {
 		t.Fatal(err)
 	}
@@ -105,6 +107,27 @@ func TestBlobPlaceReplacesDamagedBlob(t *testing.T) {
 	}
 }
 
+func TestRemoveStale(t *testing.T) {
+	b := blobStore{dir: t.TempDir()}
+	old, fresh := filepath.Join(b.dir, "tmp", "put-old"), filepath.Join(b.dir, "tmp", "put-fresh")
+	if err := os.MkdirAll(filepath.Dir(old), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{old, fresh} {
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	twoHours := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(old, twoHours, twoHours); err != nil {
+		t.Fatal(err)
+	}
+	b.removeStale(time.Hour)
+	if got := files(t, b.dir); len(got) != 1 || got[0] != fresh {
+		t.Fatalf("got %v, want only %s", got, fresh)
+	}
+}
+
 func TestBlobFailureLeavesNoFiles(t *testing.T) {
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -133,7 +156,9 @@ func TestBlobFailureLeavesNoFiles(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := b.place(canceled, tb); err == nil {
+		err = b.place(canceled, tb)
+		tb.remove()
+		if err == nil {
 			t.Fatal("place succeeded")
 		}
 		if got := files(t, b.dir); len(got) != 0 {

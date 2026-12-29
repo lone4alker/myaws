@@ -25,6 +25,7 @@ func New(dir string, log *slog.Logger) http.Handler {
 		blobs: blobStore{dir: dir},
 		log:   log,
 	}
+	s.blobs.removeStale(time.Hour) // the gateway starts s3d for each request, so this runs often
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := rand.Text()
 		w.Header().Set("x-amz-request-id", id)

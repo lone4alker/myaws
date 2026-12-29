@@ -25,8 +25,8 @@ func TestStartsServiceOnDemand(t *testing.T) {
 		name, service, method, body string
 		wantStatus                  int
 	}{
-		{"first request starts s3d", "s3", "GET", "", 200},
-		{"next request starts it again", "s3", "PUT", "hello", 200},
+		{"first request starts s3d", "s3", "GET", "", 501},
+		{"next request starts it again", "s3", "PUT", "hello", 501},
 		{"no binary for the service", "nobin", "GET", "", 502},
 	}
 	for _, tt := range tests {

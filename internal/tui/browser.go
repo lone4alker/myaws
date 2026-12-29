@@ -1,0 +1,306 @@
+package tui
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"maps"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/bubbles/key"
+	tea "github.com/charmbracelet/bubbletea"
+
+	"myaws/internal/client"
+)
+
+// entry is one row: a bucket, a folder (a common prefix), or an object.
+type entry struct {
+	name string // the text shown, relative to the folder
+	key  string // the bucket name, the folder prefix, or the object key
+	dir  bool   // enter opens it
+	size int64
+	etag string
+	time time.Time
+}
+
+type statusKind int
+
+const (
+	info statusKind = iota
+	ok
+	bad
+)
+
+// browser is the s3 pane: the buckets, or the folders and objects of one folder.
+// It also gives the details of the selected row and the status line.
+type browser struct {
+	ctx     context.Context
+	c       *client.Client
+	keys    keyMap
+	dir     string // downloads go here: the folder the TUI started in
+	bucket  string // "" shows the bucket list
+	prefix  string // the folder in the bucket: "" or a prefix that ends in "/"
+	focus   string // the key to select after the next list, so back returns to the folder you left
+	entries []entry
+	cur     cursor
+	rows    int     // list rows on screen
+	loading bool    // a list is on its way
+	listed  bool    // entries came from a list that worked
+	head    headMsg // the type and metadata of the object that enter loaded
+	status  string
+	kind    statusKind
+	confirm *entry // a delete that waits for y or n
+}
+
+func newBrowser(ctx context.Context, c *client.Client, dir string, keys keyMap) browser {
+	return browser{ctx: ctx, c: c, dir: dir, keys: keys, loading: true}
+}
+
+func (b browser) Init() tea.Cmd { return b.load() }
+
+func (b browser) load() tea.Cmd {
+	if b.bucket == "" {
+		return bucketsCmd(b.ctx, b.c)
+	}
+	return listCmd(b.ctx, b.c, b.bucket, b.prefix)
+}
+
+func (b browser) resize(rows int) browser {
+	b.rows = rows
+	b.cur = b.cur.fit(len(b.entries), rows)
+	return b
+}
+
+func (b browser) Update(msg tea.Msg) (browser, tea.Cmd) {
+	switch msg := msg.(type) {
+	case bucketsMsg:
+		if b.bucket != "" {
+			break // the user opened a bucket before the reply came
+		}
+		es := make([]entry, len(msg.buckets))
+		for i, bk := range msg.buckets {
+			es[i] = entry{name: bk.Name, key: bk.Name, dir: true, time: bk.Created}
+		}
+		b.setEntries(es)
+	case listedMsg:
+		if msg.bucket != b.bucket || msg.prefix != b.prefix {
+			break // a reply for a folder the user has left
+		}
+		var es []entry
+		for _, p := range msg.page.Prefixes {
+			es = append(es, entry{name: strings.TrimPrefix(p, b.prefix), key: p, dir: true})
+		}
+		for _, o := range msg.page.Objects {
+			es = append(es, entry{name: strings.TrimPrefix(o.Key, b.prefix), key: o.Key, size: o.Size, etag: o.ETag, time: o.LastModified})
+		}
+		b.setEntries(es)
+	case headMsg:
+		b.head = msg
+		b.setStatus(info, "")
+	case doneMsg:
+		b.setStatus(ok, "✓ "+msg.text)
+		if msg.reload {
+			b.loading = true
+			return b, b.load()
+		}
+	case errMsg:
+		b.loading = false
+		b.setStatus(bad, "✗ "+client.Printable(msg.err.Error()))
+	case pickedMsg:
+		if msg.path == "" {
+			b.setStatus(info, "upload canceled")
+			break
+		}
+		name := filepath.Base(msg.path)
+		b.setStatus(info, "uploading "+client.Printable(name)+"…")
+		return b, putCmd(b.ctx, b.c, b.bucket, b.prefix+name, msg.path)
+	case tea.KeyMsg:
+		return b.key(msg)
+	}
+	return b, nil
+}
+
+func (b browser) key(msg tea.KeyMsg) (browser, tea.Cmd) {
+	if b.confirm != nil {
+		e := *b.confirm
+		b.confirm = nil
+		if key.Matches(msg, b.keys.Yes) {
+			b.setStatus(info, "deleting "+client.Printable(e.name)+"…")
+			return b, deleteCmd(b.ctx, b.c, b.bucket, e)
+		}
+		b.setStatus(info, "kept "+client.Printable(e.name))
+		return b, nil
+	}
+	if c, moved := b.cur.move(b.keys, msg, len(b.entries), b.rows); moved {
+		b.cur = c
+		return b, nil
+	}
+	e, selected := b.selected()
+	switch {
+	case key.Matches(msg, b.keys.Refresh):
+		b.loading = true
+		b.setStatus(info, "")
+		return b, b.load()
+	case key.Matches(msg, b.keys.Open):
+		switch {
+		case !selected:
+		case !e.dir:
+			b.setStatus(info, "loading details…")
+			return b, headCmd(b.ctx, b.c, b.bucket, e.key)
+		case b.bucket == "":
+			return b.open(e.key, "", "")
+		default:
+			return b.open(b.bucket, e.key, "")
+		}
+	case key.Matches(msg, b.keys.Back):
+		if b.prefix != "" {
+			parent := b.prefix[:strings.LastIndex(strings.TrimSuffix(b.prefix, "/"), "/")+1]
+			return b.open(b.bucket, parent, b.prefix)
+		}
+		if b.bucket != "" {
+			return b.open("", "", b.bucket)
+		}
+	case key.Matches(msg, b.keys.Upload):
+		if b.bucket == "" {
+			b.setStatus(bad, "open a bucket first, then upload into it")
+			break
+		}
+		return b, func() tea.Msg { return openUploadMsg{} }
+	case key.Matches(msg, b.keys.Download):
+		if selected && !e.dir {
+			b.setStatus(info, "downloading "+client.Printable(e.name)+"…")
+			return b, downloadCmd(b.ctx, b.c, b.bucket, e.key, b.dir)
+		}
+	case key.Matches(msg, b.keys.Delete):
+		switch {
+		case !selected:
+		case e.dir && b.bucket != "":
+			b.setStatus(bad, "a folder is only a key prefix: delete the objects in it")
+		default:
+			b.confirm = &e
+			what := "object"
+			if b.bucket == "" {
+				what = "bucket"
+			}
+			b.setStatus(bad, fmt.Sprintf("Delete %s %s?", what, client.Printable(e.name)))
+		}
+	}
+	return b, nil
+}
+
+// open shows a bucket and folder; focus is the key to select when the list comes.
+func (b browser) open(bucket, prefix, focus string) (browser, tea.Cmd) {
+	b.bucket, b.prefix, b.focus = bucket, prefix, focus
+	b.entries, b.cur, b.loading, b.listed = nil, cursor{}, true, false
+	b.setStatus(info, "")
+	return b, b.load()
+}
+
+func (b *browser) setEntries(es []entry) {
+	b.entries, b.loading, b.listed = es, false, true
+	if i := slices.IndexFunc(es, func(e entry) bool { return e.key == b.focus }); i >= 0 {
+		b.cur.i = i
+	}
+	b.focus = ""
+	b.cur = b.cur.fit(len(es), b.rows)
+}
+
+func (b *browser) setStatus(k statusKind, s string) { b.kind, b.status = k, s }
+
+func (b browser) selected() (entry, bool) {
+	if len(b.entries) == 0 {
+		return entry{}, false
+	}
+	return b.entries[b.cur.i], true
+}
+
+func (b browser) title() string {
+	if b.bucket == "" {
+		return "s3 · buckets"
+	}
+	return "s3 · " + client.Printable(b.bucket+"/"+b.prefix)
+}
+
+// where is the footer text: the position of the selected row and its full name.
+func (b browser) where() (string, string) {
+	e, ok := b.selected()
+	if !ok {
+		return "0/0", strings.TrimPrefix(b.title(), "s3 · ")
+	}
+	name := e.key
+	if b.bucket != "" {
+		name = b.bucket + "/" + e.key
+	}
+	return fmt.Sprintf("%d/%d", b.cur.i+1, len(b.entries)), client.Printable(name)
+}
+
+// lines is the list pane, w cells wide.
+func (b browser) lines(w int, active bool) []string {
+	switch {
+	case len(b.entries) > 0:
+	case b.loading:
+		return note("Loading…", w)
+	case !b.listed:
+		return note("Not listed. Press r to try again.", w)
+	case b.bucket == "":
+		return note("No buckets. Make one with: myaws s3 mb NAME", w)
+	default:
+		return note("No objects here. Press u to upload a file.", w)
+	}
+	now := time.Now()
+	var out []string
+	for i := b.cur.top; i < min(b.cur.top+b.rows, len(b.entries)); i++ {
+		e := b.entries[i]
+		meta := ""
+		switch {
+		case w < 34: // too narrow: names only
+		case b.bucket == "":
+			meta = fmt.Sprintf("%8s", ago(e.time, now))
+		case e.dir:
+			meta = fmt.Sprintf("%10s  %8s", "folder", "")
+		default:
+			meta = fmt.Sprintf("%10s  %8s", humanSize(e.size), ago(e.time, now))
+		}
+		out = append(out, row(client.Printable(e.name), meta, w, i == b.cur.i, active))
+	}
+	return out
+}
+
+// details is the title and the lines of the details pane for the selected row.
+func (b browser) details(w int) (string, []string) {
+	e, selected := b.selected()
+	if !selected {
+		return "Details", nil
+	}
+	when := func(t time.Time) string { return t.Local().Format("2006-01-02 15:04:05") }
+	p := client.Printable
+	switch {
+	case b.bucket == "":
+		return "Bucket", append([]string{field("Name", p(e.key)), field("Created", when(e.time)), ""},
+			note("Press enter to open it. Press x to delete it when it is empty.", w)...)
+	case e.dir:
+		return "Folder", append(wrap(field("Prefix", p(e.key)), w), append([]string{""},
+			note(`S3 stores no folders. A folder is the part of a key before a "/", and it groups the keys under it.`, w)...)...)
+	}
+	lines := append(wrap(field("Key", p(e.key)), w),
+		field("Bucket", p(b.bucket)),
+		field("Size", fmt.Sprintf("%s (%d bytes)", humanSize(e.size), e.size)),
+		field("Modified", when(e.time)),
+	)
+	lines = append(append(lines, wrap(field("ETag", p(e.etag)), w)...), "")
+	o := b.head.obj
+	if b.head.bucket != b.bucket || b.head.key != e.key {
+		return "Object", append(lines, note("Press enter to load the type and metadata.", w)...)
+	}
+	lines = append(lines, field("Type", p(cmp.Or(o.Type, "—"))), "", boldStyle.Render("Metadata"))
+	if len(o.Meta) == 0 {
+		lines = append(lines, faintStyle.Render("none"))
+	}
+	for _, k := range slices.Sorted(maps.Keys(o.Meta)) {
+		lines = append(lines, field(p(k), p(o.Meta[k])))
+	}
+	return "Object", lines
+}

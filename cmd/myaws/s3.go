@@ -9,10 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/spf13/cobra"
 
@@ -108,9 +106,9 @@ func newS3(cl func() *client.Client) *cobra.Command {
 			}
 			w := cmd.OutOrStdout()
 			fmt.Fprintf(w, "Key:           %s\nSize:          %d\nETag:          %s\nContent-Type:  %s\nLast-Modified: %s\n",
-				safe(o.Key), o.Size, o.ETag, safe(o.Type), o.LastModified.Local().Format(time.DateTime))
+				client.Printable(o.Key), o.Size, o.ETag, client.Printable(o.Type), o.LastModified.Local().Format(time.DateTime))
 			for _, name := range slices.Sorted(maps.Keys(o.Meta)) {
-				fmt.Fprintf(w, "x-amz-meta-%s: %s\n", safe(name), safe(o.Meta[name]))
+				fmt.Fprintf(w, "x-amz-meta-%s: %s\n", client.Printable(name), client.Printable(o.Meta[name]))
 			}
 			return nil
 		}}
@@ -138,7 +136,7 @@ func listBuckets(cmd *cobra.Command, c *client.Client) error {
 		return err
 	}
 	for _, b := range bs {
-		fmt.Fprintf(cmd.OutOrStdout(), "%s  %s\n", b.Created.Local().Format(time.DateTime), safe(b.Name))
+		fmt.Fprintf(cmd.OutOrStdout(), "%s  %s\n", b.Created.Local().Format(time.DateTime), client.Printable(b.Name))
 	}
 	return nil
 }
@@ -152,10 +150,10 @@ func listObjects(cmd *cobra.Command, c *client.Client, bucket string, in client.
 			return err
 		}
 		for _, p := range page.Prefixes {
-			fmt.Fprintf(w, "%19s %10s  %s\n", "", "PRE", safe(p))
+			fmt.Fprintf(w, "%19s %10s  %s\n", "", "PRE", client.Printable(p))
 		}
 		for _, o := range page.Objects {
-			fmt.Fprintf(w, "%s %10d  %s\n", o.LastModified.Local().Format(time.DateTime), o.Size, safe(o.Key))
+			fmt.Fprintf(w, "%s %10d  %s\n", o.LastModified.Local().Format(time.DateTime), o.Size, client.Printable(o.Key))
 		}
 		if page.NextToken == "" {
 			return nil
@@ -186,7 +184,7 @@ func download(cmd *cobra.Command, c *client.Client, bucket, key, rng, file strin
 		os.Remove(file) // a part of the object must not look like all of it
 		return err
 	}
-	fmt.Fprintf(cmd.OutOrStdout(), "downloaded %s/%s to %s (%d bytes)\n", bucket, safe(key), file, n)
+	fmt.Fprintf(cmd.OutOrStdout(), "downloaded %s/%s to %s (%d bytes)\n", bucket, client.Printable(key), file, n)
 	return nil
 }
 
@@ -197,13 +195,4 @@ func objectArg(arg string) (bucket, key string, err error) {
 		return "", "", fmt.Errorf("%q is not BUCKET/KEY", arg)
 	}
 	return bucket, key, nil
-}
-
-// safe quotes text from the server that has characters a terminal acts on,
-// such as ESC or a right-to-left mark in a key.
-func safe(s string) string {
-	if strings.ContainsFunc(s, func(r rune) bool { return !unicode.IsGraphic(r) }) {
-		return strconv.QuoteToGraphic(s)
-	}
-	return s
 }

@@ -20,6 +20,9 @@ func New(endpoint string, hc *http.Client) *Client {
 	return &Client{endpoint: strings.TrimSuffix(endpoint, "/"), hc: hc}
 }
 
+// Endpoint is the gateway address that the client sends to.
+func (c *Client) Endpoint() string { return c.endpoint }
+
 // Error is an error reply. A HEAD reply has no body, so its Code is empty.
 type Error struct {
 	Status    int

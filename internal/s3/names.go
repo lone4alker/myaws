@@ -3,7 +3,19 @@ package s3
 import (
 	"net/netip"
 	"strings"
+	"unicode/utf8"
 )
+
+// checkKey applies the S3 key rule: 1 to 1024 bytes of UTF-8.
+func checkKey(k string) error {
+	switch {
+	case len(k) > 1024:
+		return errKeyTooLong
+	case !utf8.ValidString(k):
+		return errInvalidURI
+	}
+	return nil
+}
 
 // validBucketName applies the S3 bucket naming rules.
 func validBucketName(n string) bool {

@@ -13,7 +13,8 @@ import (
 // The first update creates the tables; a view before it sees none.
 var (
 	tableBuckets = []byte("buckets")
-	tables       = [][]byte{tableBuckets}
+	tableObjects = []byte("objects")
+	tables       = [][]byte{tableBuckets, tableObjects}
 )
 
 // meta is the index. It opens bbolt for one transaction only, so the s3d

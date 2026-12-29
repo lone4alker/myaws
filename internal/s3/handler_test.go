@@ -44,9 +44,9 @@ func TestNotImplemented(t *testing.T) {
 		wantBody     bool
 	}{
 		{http.MethodGet, "/photos", true},
-		{http.MethodGet, "/photos/k", true},
-		{http.MethodPut, "/photos/k", true},
-		{http.MethodHead, "/photos/k", false},
+		{http.MethodDelete, "/photos/k", true},
+		{http.MethodPut, "/photos/k?tagging", true},
+		{http.MethodHead, "/photos/k?acl", false},
 	}
 	h := New(t.TempDir(), slog.New(slog.DiscardHandler))
 	for _, tt := range tests {

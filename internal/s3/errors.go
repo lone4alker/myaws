@@ -25,6 +25,14 @@ var (
 	errInternal                = &apiError{"InternalError", http.StatusInternalServerError, "We encountered an internal error. Please try again."}
 	errNotImplemented          = &apiError{"NotImplemented", http.StatusNotImplemented, "A header or request you provided implies functionality that is not implemented."}
 	errSlowDown                = &apiError{"SlowDown", http.StatusServiceUnavailable, "Please reduce your request rate."}
+	errNoSuchKey               = &apiError{"NoSuchKey", http.StatusNotFound, "The specified key does not exist."}
+	errKeyTooLong              = &apiError{"KeyTooLongError", http.StatusBadRequest, "Your key is too long."}
+	errMissingContentLength    = &apiError{"MissingContentLength", http.StatusLengthRequired, "You must provide the Content-Length HTTP header."}
+	errEntityTooLarge          = &apiError{"EntityTooLarge", http.StatusBadRequest, "Your proposed upload exceeds the maximum allowed object size."}
+	errIncompleteBody          = &apiError{"IncompleteBody", http.StatusBadRequest, "You did not provide the number of bytes specified by the Content-Length HTTP header."}
+	errInvalidDigest           = &apiError{"InvalidDigest", http.StatusBadRequest, "The Content-MD5 you specified is not valid."}
+	errBadDigest               = &apiError{"BadDigest", http.StatusBadRequest, "The Content-MD5 you specified did not match what we received."}
+	errMetadataTooLarge        = &apiError{"MetadataTooLarge", http.StatusBadRequest, "Your metadata headers exceed the maximum allowed metadata size."}
 )
 
 type errorBody struct {

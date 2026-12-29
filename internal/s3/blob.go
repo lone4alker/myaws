@@ -23,6 +23,8 @@ type tempBlob struct {
 	size int64
 }
 
+func (t tempBlob) remove() { os.Remove(t.path) }
+
 func (b blobStore) path(hash string) string {
 	return filepath.Join(b.dir, "blobs", hash[:2], hash)
 }

@@ -48,6 +48,6 @@ func (s services) where() (string, string) {
 func (s services) details(w int) (string, []string) {
 	sv := s.selected()
 	lines := append([]string{boldStyle.Render(sv.title), ""}, note(sv.about, w)...)
-	lines = append(append(lines, ""), wrap(field("Endpoint", client.Printable(s.endpoint)), w)...)
+	lines = append(append(lines, ""), longField("Endpoint", client.Printable(s.endpoint), w)...)
 	return sv.name, append(append(lines, ""), note("Press enter to open it.", w)...)
 }

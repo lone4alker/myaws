@@ -3,9 +3,9 @@ package tui
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -20,7 +20,7 @@ import (
 type entry struct {
 	name string // the text shown, relative to the folder
 	key  string // the bucket name, the folder prefix, or the object key
-	dir  bool   // enter opens it
+	dir  bool   // enter opens it as a list
 	size int64
 	etag string
 	time time.Time
@@ -37,26 +37,29 @@ const (
 // browser is the s3 pane: the buckets, or the folders and objects of one folder.
 // It also gives the details of the selected row and the status line.
 type browser struct {
-	ctx     context.Context
-	c       *client.Client
-	keys    keyMap
-	dir     string // downloads go here: the folder the TUI started in
-	bucket  string // "" shows the bucket list
-	prefix  string // the folder in the bucket: "" or a prefix that ends in "/"
-	focus   string // the key to select after the next list, so back returns to the folder you left
-	entries []entry
-	cur     cursor
-	rows    int     // list rows on screen
-	loading bool    // a list is on its way
-	listed  bool    // entries came from a list that worked
-	head    headMsg // the type and metadata of the object that enter loaded
-	status  string
-	kind    statusKind
-	confirm *entry // a delete that waits for y or n
+	ctx        context.Context
+	c          *client.Client
+	keys       keyMap
+	dir        string // downloads, and relative upload paths, start here: the folder the TUI started in
+	bucket     string // "" shows the bucket list
+	prefix     string // the folder in the bucket: "" or a prefix that ends in "/"
+	focus      string // the key to select after the next list, so back returns to the folder you left
+	entries    []entry
+	cur        cursor
+	rows       int  // list rows on screen
+	loading    bool // a list is on its way
+	listed     bool // entries came from a list that worked
+	offline    bool // the last request did not reach the gateway
+	retrying   bool // a retryMsg is on its way
+	retryAfter time.Duration
+	head       headMsg // the type and metadata of the object that enter loaded
+	status     string
+	kind       statusKind
+	confirm    *entry // a delete that waits for y or n
 }
 
 func newBrowser(ctx context.Context, c *client.Client, dir string, keys keyMap) browser {
-	return browser{ctx: ctx, c: c, dir: dir, keys: keys, loading: true}
+	return browser{ctx: ctx, c: c, dir: dir, keys: keys, loading: true, retryAfter: 3 * time.Second}
 }
 
 func (b browser) Init() tea.Cmd { return b.load() }
@@ -69,12 +72,19 @@ func (b browser) load() tea.Cmd {
 }
 
 func (b browser) resize(rows int) browser {
-	b.rows = rows
+	b.rows = max(rows-1, 1) // one row shows the column names
 	b.cur = b.cur.fit(len(b.entries), rows)
 	return b
 }
 
 func (b browser) Update(msg tea.Msg) (browser, tea.Cmd) {
+	switch msg.(type) {
+	case bucketsMsg, listedMsg, headMsg, viewMsg, doneMsg, createdMsg:
+		if b.offline {
+			b.setStatus(ok, "✓ the gateway answers again")
+		}
+		b.offline = false
+	}
 	switch msg := msg.(type) {
 	case bucketsMsg:
 		if b.bucket != "" {
@@ -99,24 +109,41 @@ func (b browser) Update(msg tea.Msg) (browser, tea.Cmd) {
 		b.setEntries(es)
 	case headMsg:
 		b.head = msg
+	case viewMsg:
 		b.setStatus(info, "")
 	case doneMsg:
 		b.setStatus(ok, "✓ "+msg.text)
 		if msg.reload {
-			b.loading = true
+			b.focus, b.loading = msg.focus, true
 			return b, b.load()
 		}
+	case createdMsg:
+		var cmd tea.Cmd
+		b, cmd = b.open("", "", msg.bucket)
+		b.setStatus(ok, "✓ created bucket "+client.Printable(msg.bucket))
+		return b, cmd
+	case submitMsg:
+		if msg.kind == bucketDialog {
+			b.setStatus(info, "creating bucket "+client.Printable(msg.bucket)+"…")
+			return b, createBucketCmd(b.ctx, b.c, msg.bucket)
+		}
+		b.setStatus(info, "uploading "+client.Printable(msg.bucket+"/"+msg.key)+"…")
+		return b, putCmd(b.ctx, b.c, msg.bucket, msg.key, msg.file)
 	case errMsg:
 		b.loading = false
-		b.setStatus(bad, "✗ "+client.Printable(msg.err.Error()))
-	case pickedMsg:
-		if msg.path == "" {
-			b.setStatus(info, "upload canceled")
+		if !errors.Is(msg.err, client.ErrUnreachable) {
+			b.setStatus(bad, "✗ "+client.Printable(msg.err.Error()))
 			break
 		}
-		name := filepath.Base(msg.path)
-		b.setStatus(info, "uploading "+client.Printable(name)+"…")
-		return b, putCmd(b.ctx, b.c, b.bucket, b.prefix+name, msg.path)
+		b.offline = true
+		b.setStatus(info, "") // the footer says it once, on the left
+		if !b.retrying {
+			b.retrying = true
+			return b, tea.Tick(b.retryAfter, func(time.Time) tea.Msg { return retryMsg{} })
+		}
+	case retryMsg:
+		b.retrying, b.loading = false, true
+		return b, b.load()
 	case tea.KeyMsg:
 		return b.key(msg)
 	}
@@ -148,8 +175,8 @@ func (b browser) key(msg tea.KeyMsg) (browser, tea.Cmd) {
 		switch {
 		case !selected:
 		case !e.dir:
-			b.setStatus(info, "loading details…")
-			return b, headCmd(b.ctx, b.c, b.bucket, e.key)
+			b.setStatus(info, "opening "+client.Printable(e.name)+"…")
+			return b, tea.Batch(headCmd(b.ctx, b.c, b.bucket, e.key), viewCmd(b.ctx, b.c, b.bucket, e.key, e.size))
 		case b.bucket == "":
 			return b.open(e.key, "", "")
 		default:
@@ -163,12 +190,6 @@ func (b browser) key(msg tea.KeyMsg) (browser, tea.Cmd) {
 		if b.bucket != "" {
 			return b.open("", "", b.bucket)
 		}
-	case key.Matches(msg, b.keys.Upload):
-		if b.bucket == "" {
-			b.setStatus(bad, "open a bucket first, then upload into it")
-			break
-		}
-		return b, func() tea.Msg { return openUploadMsg{} }
 	case key.Matches(msg, b.keys.Download):
 		if selected && !e.dir {
 			b.setStatus(info, "downloading "+client.Printable(e.name)+"…")
@@ -217,6 +238,17 @@ func (b browser) selected() (entry, bool) {
 	return b.entries[b.cur.i], true
 }
 
+// dest is where an upload goes at first: the open folder, or the selected bucket.
+func (b browser) dest() string {
+	if b.bucket != "" {
+		return b.bucket + "/" + b.prefix
+	}
+	if e, ok := b.selected(); ok {
+		return e.key + "/"
+	}
+	return ""
+}
+
 func (b browser) title() string {
 	if b.bucket == "" {
 		return "s3 · buckets"
@@ -241,28 +273,40 @@ func (b browser) where() (string, string) {
 func (b browser) lines(w int, active bool) []string {
 	switch {
 	case len(b.entries) > 0:
+	case b.offline || !b.loading && !b.listed:
+		return note("Not listed. Press r to try again.", w)
 	case b.loading:
 		return note("Loading…", w)
-	case !b.listed:
-		return note("Not listed. Press r to try again.", w)
 	case b.bucket == "":
-		return note("No buckets. Make one with: myaws s3 mb NAME", w)
+		return note("No buckets yet. Press n to make one.", w)
 	default:
 		return note("No objects here. Press u to upload a file.", w)
 	}
+	// cols gives the columns after the name: Created for a bucket; Size and Modified for an object.
+	cols := func(vs ...any) string {
+		switch {
+		case w < 34:
+			return "" // too narrow: names only
+		case b.bucket == "":
+			return fmt.Sprintf("%8s", vs...)
+		}
+		return fmt.Sprintf("%10s  %8s", vs...)
+	}
+	out := []string{header("Name", cols("Size", "Modified"), w)}
+	if b.bucket == "" {
+		out[0] = header("Name", cols("Created"), w)
+	}
 	now := time.Now()
-	var out []string
 	for i := b.cur.top; i < min(b.cur.top+b.rows, len(b.entries)); i++ {
 		e := b.entries[i]
-		meta := ""
+		var meta string
 		switch {
-		case w < 34: // too narrow: names only
 		case b.bucket == "":
-			meta = fmt.Sprintf("%8s", ago(e.time, now))
+			meta = cols(ago(e.time, now))
 		case e.dir:
-			meta = fmt.Sprintf("%10s  %8s", "folder", "")
+			meta = cols("—", "—")
 		default:
-			meta = fmt.Sprintf("%10s  %8s", humanSize(e.size), ago(e.time, now))
+			meta = cols(humanSize(e.size), ago(e.time, now))
 		}
 		out = append(out, row(client.Printable(e.name), meta, w, i == b.cur.i, active))
 	}
@@ -282,22 +326,22 @@ func (b browser) details(w int) (string, []string) {
 		return "Bucket", append([]string{field("Name", p(e.key)), field("Created", when(e.time)), ""},
 			note("Press enter to open it. Press x to delete it when it is empty.", w)...)
 	case e.dir:
-		return "Folder", append(wrap(field("Prefix", p(e.key)), w), append([]string{""},
+		return "Folder", append(longField("Prefix", p(e.key), w), append([]string{""},
 			note(`S3 stores no folders. A folder is the part of a key before a "/", and it groups the keys under it.`, w)...)...)
 	}
-	lines := append(wrap(field("Key", p(e.key)), w),
+	lines := append(longField("Key", p(e.key), w),
 		field("Bucket", p(b.bucket)),
 		field("Size", fmt.Sprintf("%s (%d bytes)", humanSize(e.size), e.size)),
 		field("Modified", when(e.time)),
 	)
-	lines = append(append(lines, wrap(field("ETag", p(e.etag)), w)...), "")
+	lines = append(append(lines, longField("ETag", p(e.etag), w)...), "")
 	o := b.head.obj
 	if b.head.bucket != b.bucket || b.head.key != e.key {
-		return "Object", append(lines, note("Press enter to load the type and metadata.", w)...)
+		return "Object", append(lines, note("Press enter to open it and load its type and metadata.", w)...)
 	}
 	lines = append(lines, field("Type", p(cmp.Or(o.Type, "—"))), "", boldStyle.Render("Metadata"))
 	if len(o.Meta) == 0 {
-		lines = append(lines, faintStyle.Render("none"))
+		lines = append(lines, mutedStyle.Render("none"))
 	}
 	for _, k := range slices.Sorted(maps.Keys(o.Meta)) {
 		lines = append(lines, field(p(k), p(o.Meta[k])))

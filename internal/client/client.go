@@ -4,8 +4,10 @@ package client
 import (
 	"cmp"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 )
@@ -39,9 +41,15 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("%s (HTTP %d, request ID %s)", msg, e.Status, e.RequestID)
 }
 
+// ErrUnreachable means that no gateway answers at the endpoint: it does not run, or the address is wrong.
+var ErrUnreachable = errors.New("cannot reach the gateway")
+
 // do sends req and returns a 2xx response; any other reply becomes an *Error.
 func (c *Client) do(req *http.Request) (*http.Response, error) {
 	resp, err := c.hc.Do(req)
+	if op := (*net.OpError)(nil); errors.As(err, &op) && op.Op == "dial" {
+		return nil, fmt.Errorf("%w at %s: %w", ErrUnreachable, c.endpoint, err)
+	}
 	if err != nil {
 		return nil, err // it already names the method and the URL
 	}

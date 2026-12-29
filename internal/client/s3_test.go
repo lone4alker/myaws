@@ -184,3 +184,15 @@ func TestErrors(t *testing.T) {
 		t.Fatal("ListBuckets with no gateway succeeded")
 	}
 }
+
+func TestUnreachable(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close() // nothing listens at its address now
+	_, err := New(srv.URL, srv.Client()).ListBuckets(t.Context())
+	if !errors.Is(err, ErrUnreachable) {
+		t.Fatalf("got %v, want ErrUnreachable", err)
+	}
+	if _, err := newClient(t).ListBuckets(t.Context()); errors.Is(err, ErrUnreachable) {
+		t.Fatal("a gateway that answers is unreachable")
+	}
+}

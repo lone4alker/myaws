@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/filepicker"
@@ -10,14 +11,13 @@ import (
 	"myaws/internal/client"
 )
 
-// upload picks a local file with bubbles/filepicker; the browser sends it.
+// upload picks a local file with bubbles/filepicker, for the File field of the upload dialog.
 type upload struct {
 	picker filepicker.Model
-	target string // where the file goes, such as photos/2024/
 	keys   keyMap
 }
 
-func newUpload(dir, target string, keys keyMap, rows int) upload {
+func newUpload(dir string, keys keyMap, rows int) upload {
 	fp := filepicker.New()
 	fp.CurrentDirectory = dir
 	fp.AutoHeight = false
@@ -25,14 +25,14 @@ func newUpload(dir, target string, keys keyMap, rows int) upload {
 	fp.Styles = pickerStyles()
 	fp.KeyMap.Back = key.NewBinding(key.WithKeys("backspace", "h", "left"), key.WithHelp("⌫ h", "parent folder"))
 	fp.KeyMap.Open.SetHelp("enter", "open folder")
-	fp.KeyMap.Select.SetHelp("enter", "upload the file")
-	return upload{picker: fp, target: target, keys: keys}.resize(rows)
+	fp.KeyMap.Select.SetHelp("enter", "pick the file")
+	return upload{picker: fp, keys: keys}.resize(rows)
 }
 
 func (u upload) Init() tea.Cmd { return u.picker.Init() }
 
 func (u upload) resize(rows int) upload {
-	u.picker.SetHeight(max(rows-1, 1)) // one row shows the current folder
+	u.picker.SetHeight(max(rows-2, 1)) // two rows show the current folder and the column names
 	return u
 }
 
@@ -50,13 +50,14 @@ func (u upload) Update(msg tea.Msg) (upload, tea.Cmd) {
 
 func pick(path string) tea.Cmd { return func() tea.Msg { return pickedMsg{path} } }
 
-// lines is the list pane while a file is picked: the current folder, then its files.
+// lines is the list pane while a file is picked: the current folder, the column names, then its files.
 func (u upload) lines() []string {
-	return append([]string{faintStyle.Render(client.Printable(u.picker.CurrentDirectory))}, strings.Split(u.picker.View(), "\n")...)
+	names := headStyle.Render(fmt.Sprintf(" %*s %s", u.picker.Styles.FileSize.GetWidth(), "Size", "Name")) // in the cells of the picker
+	return append([]string{mutedStyle.Render(client.Printable(u.picker.CurrentDirectory)), names}, strings.Split(u.picker.View(), "\n")...)
 }
 
-// details is the details pane: where the file goes, and the keys of the picker.
+// details is the details pane: the keys of the picker.
 func (u upload) details() (string, []string) {
 	k := u.picker.KeyMap
-	return "Upload", append([]string{field("To", u.target), ""}, keyLines([]key.Binding{k.Up, k.Down, k.Open, k.Select, k.Back, u.keys.Cancel})...)
+	return "Pick a file", keyLines([]key.Binding{k.Up, k.Down, k.Open, k.Select, k.Back, u.keys.Cancel})
 }

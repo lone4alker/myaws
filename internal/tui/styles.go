@@ -10,36 +10,49 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-// Text keeps the terminal's own colors, and no background is painted.
-// The one accent marks the active pane, the selection and the keys.
+// The palette: text in white #DEDEDE, borders and the selection bar in gray #4D4D4D,
+// and one accent, #F2572B, for the active pane, the selection mark and the keys.
+// Secondary text is #959595, halfway between the two grays. The terminal background stays.
 var (
 	accent = lipgloss.Color("#F2572B")
+	white  = lipgloss.Color("#DEDEDE")
+	mid    = lipgloss.Color("#959595")
+	gray   = lipgloss.Color("#4D4D4D")
 	danger = lipgloss.Color("1") // ANSI red, so the terminal theme sets it
-	rule   = lipgloss.Color("8") // ANSI gray, for the borders of inactive panes
 
+	textStyle   = lipgloss.NewStyle().Foreground(white)
+	boldStyle   = textStyle.Bold(true)
+	mutedStyle  = lipgloss.NewStyle().Foreground(mid)
 	accentStyle = lipgloss.NewStyle().Foreground(accent)
 	strongStyle = accentStyle.Bold(true)
-	boldStyle   = lipgloss.NewStyle().Bold(true)
-	faintStyle  = lipgloss.NewStyle().Faint(true)
 	errStyle    = lipgloss.NewStyle().Foreground(danger)
+	barStyle    = lipgloss.NewStyle().Background(gray).Foreground(white) // the selected row
+	headStyle   = mutedStyle.Bold(true)                                  // the column names over a list
 )
 
 const (
-	servicesWidth       = 20
+	servicesWidth       = 34
 	minWidth, minHeight = 60, 12
 	paneChrome          = 4 // the two borders and one cell of padding on each side
 	paneTop             = 4 // the two borders, the title and the blank line under it
 )
 
-// pane draws a w×h box with rounded borders: a bold title, a blank line, then lines.
-// The active pane has its border and title in the accent.
-func pane(title string, lines []string, w, h int, active bool) string {
+// pane draws a w×h box with rounded borders: a bold title with commands on its right,
+// a blank line, then lines. The active pane has its border and title in the accent.
+func pane(title, commands string, lines []string, w, h int, active bool) string {
 	inner := max(w-paneChrome, 0)
-	border, head := rule, boldStyle
+	border, head := gray, boldStyle
 	if active {
 		border, head = accent, strongStyle
 	}
-	body := append([]string{head.Render(ansi.Truncate(title, inner, "…")), ""}, lines...)
+	if lipgloss.Width(commands)+14 > inner {
+		commands = "" // too narrow: the keys still work, and the Keys pane lists them
+	}
+	top := head.Render(ansi.Truncate(title, max(inner-lipgloss.Width(commands)-3, 0), "…")) // 3 cells apart
+	if commands != "" {
+		top += strings.Repeat(" ", inner-lipgloss.Width(top)-lipgloss.Width(commands)) + commands
+	}
+	body := append([]string{top, ""}, lines...)
 	body = body[:min(len(body), max(h-2, 0))]
 	for i, l := range body {
 		body[i] = ansi.Truncate(l, inner, "…")
@@ -49,55 +62,93 @@ func pane(title string, lines []string, w, h int, active bool) string {
 }
 
 // row is one list line of width w: a marker, the text, then meta on the right.
-// The marker ▌ is in the accent when the row is selected and its pane is active.
+// The selected row of the active pane is a gray bar with an accent mark.
 func row(text, meta string, w int, selected, active bool) string {
-	width := max(w-2-lipgloss.Width(meta), 1)
-	text = ansi.Truncate(text, width, "…")
-	pad := strings.Repeat(" ", width-lipgloss.Width(text))
-	marker, style := "  ", lipgloss.NewStyle()
+	text, rest := cells(text, meta, w)
 	switch {
 	case selected && active:
-		marker, style = accentStyle.Render("▌ "), strongStyle
+		return barStyle.Foreground(accent).Render("▌ ") + barStyle.Bold(true).Render(text) + barStyle.Render(rest)
 	case selected:
-		marker, style = faintStyle.Render("▌ "), boldStyle
+		return mutedStyle.Render("▌ ") + boldStyle.Render(text) + mutedStyle.Render(rest)
 	}
-	return marker + style.Render(text) + pad + faintStyle.Render(meta)
+	return "  " + textStyle.Render(text) + mutedStyle.Render(rest)
+}
+
+// header is the column names over a list, in the same cells as row.
+func header(text, meta string, w int) string {
+	text, rest := cells(text, meta, w)
+	return headStyle.Render("  " + text + rest)
+}
+
+// cells fits text after the marker, and gives the padding, then meta, then one cell before the edge.
+func cells(text, meta string, w int) (string, string) {
+	width := max(w-3-lipgloss.Width(meta), 1)
+	text = ansi.Truncate(text, width, "…")
+	return text, strings.Repeat(" ", width-lipgloss.Width(text)) + meta + " "
 }
 
 // field is one "name  value" line of a details pane.
 func field(name, value string) string {
-	return faintStyle.Render(fmt.Sprintf("%-8s", name)) + " " + value
+	return mutedStyle.Render(fmt.Sprintf("%-8s", name)) + " " + textStyle.Render(value)
 }
 
-// note is faint text, wrapped to w cells.
-func note(s string, w int) []string {
-	lines := wrap(s, w)
+// longField is a field whose value can be long with no spaces, such as a key: it breaks at w cells.
+func longField(name, value string, w int) []string {
+	return strings.Split(ansi.Hardwrap(field(name, value), max(w, 1), true), "\n")
+}
+
+// para is s wrapped to w cells, each line in style st.
+func para(st lipgloss.Style, s string, w int) []string {
+	lines := strings.Split(ansi.Wrap(s, max(w, 1), ""), "\n")
 	for i, l := range lines {
-		lines[i] = faintStyle.Render(l)
+		lines[i] = st.Render(l)
 	}
 	return lines
 }
 
-func wrap(s string, w int) []string { return strings.Split(ansi.Wrap(s, max(w, 1), ""), "\n") }
+func note(s string, w int) []string { return para(mutedStyle, s, w) }
 
 // keyLines is the Keys pane: one binding on each line.
 func keyLines(bs []key.Binding) []string {
 	out := make([]string, len(bs))
 	for i, b := range bs {
-		out[i] = accentStyle.Render(fmt.Sprintf("%-7s", b.Help().Key)) + " " + b.Help().Desc
+		out[i] = accentStyle.Render(fmt.Sprintf("%-7s", b.Help().Key)) + " " + textStyle.Render(b.Help().Desc)
 	}
 	return out
+}
+
+// hint renders pairs of a key and what it does, such as "enter upload · esc cancel".
+func hint(pairs ...string) string {
+	var parts []string
+	for i := 0; i+1 < len(pairs); i += 2 {
+		parts = append(parts, accentStyle.Render(pairs[i])+" "+mutedStyle.Render(pairs[i+1]))
+	}
+	return strings.Join(parts, mutedStyle.Render(" · "))
+}
+
+// overlay draws box over the middle of base, a view w cells wide and h lines high.
+func overlay(base, box string, w, h int) string {
+	lines, boxLines := strings.Split(base, "\n"), strings.Split(box, "\n")
+	bw := lipgloss.Width(box)
+	x, y := max((w-bw)/2, 0), max((h-len(boxLines))/2, 0)
+	for i, bl := range boxLines {
+		if j := y + i; j < len(lines) {
+			lines[j] = ansi.Truncate(lines[j], x, "") + ansi.ResetStyle + bl + ansi.TruncateLeft(lines[j], x+bw, "")
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func pickerStyles() filepicker.Styles {
 	s := filepicker.DefaultStyles()
 	s.Cursor = accentStyle
 	s.Selected = strongStyle
+	s.File = textStyle
 	s.Directory = boldStyle
-	s.Symlink = lipgloss.NewStyle().Italic(true)
-	s.DisabledCursor, s.DisabledFile, s.DisabledSelected = faintStyle, faintStyle, faintStyle
-	s.Permission = faintStyle
-	s.FileSize = s.FileSize.UnsetForeground().Faint(true)
-	s.EmptyDirectory = s.EmptyDirectory.UnsetForeground().Faint(true).SetString("No files in this folder.")
+	s.Symlink = textStyle.Italic(true)
+	s.DisabledCursor, s.DisabledFile, s.DisabledSelected = mutedStyle, mutedStyle, mutedStyle
+	s.Permission = mutedStyle
+	s.FileSize = s.FileSize.Foreground(mid)
+	s.EmptyDirectory = s.EmptyDirectory.Foreground(mid).SetString("No files in this folder.")
 	return s
 }

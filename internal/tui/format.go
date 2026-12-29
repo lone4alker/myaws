@@ -38,10 +38,3 @@ func ago(t, now time.Time) string {
 	}
 	return fmt.Sprintf("%dy ago", int(d.Hours()/24/365))
 }
-
-func plural(n int, word string) string {
-	if n == 1 {
-		return "1 " + word
-	}
-	return fmt.Sprintf("%d %ss", n, word)
-}

@@ -2,6 +2,7 @@ package s3
 
 import (
 	"encoding/xml"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -42,15 +43,15 @@ func TestNotImplemented(t *testing.T) {
 		method, path string
 		wantBody     bool
 	}{
-		{http.MethodGet, "/", true},
-		{http.MethodPut, "/b", true},
-		{http.MethodGet, "/b/k", true},
-		{http.MethodHead, "/b/k", false},
+		{http.MethodGet, "/photos", true},
+		{http.MethodGet, "/photos/k", true},
+		{http.MethodPut, "/photos/k", true},
+		{http.MethodHead, "/photos/k", false},
 	}
+	h := New(t.TempDir(), slog.New(slog.DiscardHandler))
 	for _, tt := range tests {
 		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
-			rec := httptest.NewRecorder()
-			New().ServeHTTP(rec, httptest.NewRequest(tt.method, tt.path, nil))
+			rec := do(h, tt.method, tt.path)
 			id := rec.Header().Get("x-amz-request-id")
 			if rec.Code != http.StatusNotImplemented || id == "" {
 				t.Fatalf("got %d with request ID %q, want 501 with an ID", rec.Code, id)

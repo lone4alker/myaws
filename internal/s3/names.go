@@ -1,0 +1,35 @@
+package s3
+
+import (
+	"net/netip"
+	"strings"
+)
+
+// validBucketName applies the S3 bucket naming rules.
+func validBucketName(n string) bool {
+	if len(n) < 3 || len(n) > 63 || strings.Contains(n, "..") {
+		return false
+	}
+	if strings.ContainsFunc(n, func(c rune) bool {
+		return (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '.' && c != '-'
+	}) {
+		return false
+	}
+	if strings.Trim(n, ".-") != n { // starts or ends with "." or "-"
+		return false
+	}
+	if _, err := netip.ParseAddr(n); err == nil {
+		return false
+	}
+	for _, p := range []string{"xn--", "sthree-", "amzn-s3-demo-"} {
+		if strings.HasPrefix(n, p) {
+			return false
+		}
+	}
+	for _, s := range []string{"-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3"} {
+		if strings.HasSuffix(n, s) {
+			return false
+		}
+	}
+	return true
+}

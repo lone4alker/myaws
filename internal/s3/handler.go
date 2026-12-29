@@ -3,22 +3,58 @@ package s3
 
 import (
 	"crypto/rand"
+	"encoding/xml"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
+	"time"
 )
 
-// New returns the S3 handler. No http.ServeMux: it redirects keys with "//" or "..".
-func New() http.Handler {
+type service struct {
+	meta meta
+	log  *slog.Logger
+}
+
+// New returns the S3 handler for the data in dir. No http.ServeMux: it redirects keys with "//" or "..".
+func New(dir string, log *slog.Logger) http.Handler {
+	s := &service{meta: meta{path: filepath.Join(dir, "meta.db"), timeout: 5 * time.Second}, log: log}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := rand.Text()
 		w.Header().Set("x-amz-request-id", id)
-		if _, _, err := splitPath(r.URL.EscapedPath()); err != nil {
-			writeError(w, r, id, errInvalidURI)
-			return
+		if err := s.serve(w, r); err != nil {
+			writeError(w, r, id, toAPIError(err, s.log))
 		}
-		writeError(w, r, id, errNotImplemented)
 	})
+}
+
+func (s *service) serve(w http.ResponseWriter, r *http.Request) error {
+	bucket, key, err := splitPath(r.URL.EscapedPath())
+	switch {
+	case err != nil:
+		return errInvalidURI
+	case r.URL.RawQuery != "":
+		return errNotImplemented // no subresource exists yet, so "PUT /b?acl" cannot create a bucket
+	case bucket == "":
+		if r.Method == http.MethodGet {
+			return s.listBuckets(w, r)
+		}
+	case key == "":
+		switch r.Method {
+		case http.MethodPut:
+			return s.createBucket(w, r, bucket)
+		case http.MethodHead:
+			return s.headBucket(r, bucket)
+		case http.MethodDelete:
+			return s.deleteBucket(w, r, bucket)
+		case http.MethodGet:
+			return errNotImplemented
+		}
+	default:
+		return errNotImplemented
+	}
+	return errMethodNotAllowed
 }
 
 // splitPath splits before it decodes: "/b/a%2Fc" is bucket "b", key "a/c".
@@ -31,4 +67,11 @@ func splitPath(escaped string) (bucket, key string, err error) {
 		return "", "", err
 	}
 	return bucket, key, nil
+}
+
+func writeXML(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(xml.Header))
+	_ = xml.NewEncoder(w).Encode(v)
 }

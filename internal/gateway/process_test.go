@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http/httptest"
-	"strings"
 	"testing"
 )
 
@@ -14,7 +13,8 @@ func TestStartsServiceOnDemand(t *testing.T) {
 	if err := Build(t.Context(), dir, "s3"); err != nil {
 		t.Fatal(err)
 	}
-	var addr string // where Exec started the service of the last request
+	t.Chdir(t.TempDir()) // s3d keeps its data in the working directory
+	var addr string      // where Exec started the service of the last request
 	start := func(ctx context.Context, name string) (string, func(), error) {
 		a, stop, err := Exec(dir)(ctx, name)
 		addr = a
@@ -22,16 +22,16 @@ func TestStartsServiceOnDemand(t *testing.T) {
 	}
 
 	tests := []struct {
-		name, service, method, body string
+		name, service, method, path string
 		wantStatus                  int
 	}{
-		{"first request starts s3d", "s3", "GET", "", 501},
-		{"next request starts it again", "s3", "PUT", "hello", 501},
-		{"no binary for the service", "nobin", "GET", "", 502},
+		{"first request starts s3d", "s3", "PUT", "/photos", 200},
+		{"next s3d finds the bucket on disk", "s3", "HEAD", "/photos", 200},
+		{"no binary for the service", "nobin", "GET", "/", 502},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			req := httptest.NewRequest(tt.method, "/b/k", strings.NewReader(tt.body))
+			req := httptest.NewRequest(tt.method, tt.path, nil)
 			rec := httptest.NewRecorder()
 			New(tt.service, start, slog.New(slog.DiscardHandler)).ServeHTTP(rec, req)
 			if rec.Code != tt.wantStatus {

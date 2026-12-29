@@ -2,6 +2,8 @@ package s3
 
 import (
 	"encoding/xml"
+	"errors"
+	"log/slog"
 	"net/http"
 )
 
@@ -12,9 +14,17 @@ type apiError struct {
 	message string
 }
 
+func (e *apiError) Error() string { return e.code }
+
 var (
-	errInvalidURI     = &apiError{"InvalidURI", http.StatusBadRequest, "Couldn't parse the specified URI."}
-	errNotImplemented = &apiError{"NotImplemented", http.StatusNotImplemented, "A header or request you provided implies functionality that is not implemented."}
+	errInvalidURI              = &apiError{"InvalidURI", http.StatusBadRequest, "Couldn't parse the specified URI."}
+	errInvalidBucketName       = &apiError{"InvalidBucketName", http.StatusBadRequest, "The specified bucket is not valid."}
+	errNoSuchBucket            = &apiError{"NoSuchBucket", http.StatusNotFound, "The specified bucket does not exist."}
+	errMethodNotAllowed        = &apiError{"MethodNotAllowed", http.StatusMethodNotAllowed, "The specified method is not allowed against this resource."}
+	errBucketAlreadyOwnedByYou = &apiError{"BucketAlreadyOwnedByYou", http.StatusConflict, "Your previous request to create the named bucket succeeded and you already own it."}
+	errInternal                = &apiError{"InternalError", http.StatusInternalServerError, "We encountered an internal error. Please try again."}
+	errNotImplemented          = &apiError{"NotImplemented", http.StatusNotImplemented, "A header or request you provided implies functionality that is not implemented."}
+	errSlowDown                = &apiError{"SlowDown", http.StatusServiceUnavailable, "Please reduce your request rate."}
 )
 
 type errorBody struct {
@@ -24,14 +34,20 @@ type errorBody struct {
 	RequestID string `xml:"RequestId"`
 }
 
+// toAPIError returns err as an S3 error; it logs and hides any other error.
+func toAPIError(err error, log *slog.Logger) *apiError {
+	if e, ok := errors.AsType[*apiError](err); ok {
+		return e
+	}
+	log.Error("internal error", "err", err)
+	return errInternal
+}
+
 // writeError sends e as S3 XML; HEAD gets the status only.
 func writeError(w http.ResponseWriter, r *http.Request, requestID string, e *apiError) {
 	if r.Method == http.MethodHead {
 		w.WriteHeader(e.status)
 		return
 	}
-	w.Header().Set("Content-Type", "application/xml")
-	w.WriteHeader(e.status)
-	_, _ = w.Write([]byte(xml.Header))
-	_ = xml.NewEncoder(w).Encode(errorBody{Code: e.code, Message: e.message, RequestID: requestID})
+	writeXML(w, e.status, errorBody{Code: e.code, Message: e.message, RequestID: requestID})
 }

@@ -44,7 +44,7 @@ func TestNotImplemented(t *testing.T) {
 		wantBody     bool
 	}{
 		{http.MethodGet, "/photos", true},
-		{http.MethodDelete, "/photos/k", true},
+		{http.MethodPost, "/photos?uploads", true},
 		{http.MethodPut, "/photos/k?tagging", true},
 		{http.MethodHead, "/photos/k?acl", false},
 	}

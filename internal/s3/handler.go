@@ -63,7 +63,7 @@ func (s *service) serve(w http.ResponseWriter, r *http.Request) error {
 		case http.MethodGet, http.MethodHead:
 			return s.getObject(w, r, bucket, key)
 		case http.MethodDelete:
-			return errNotImplemented
+			return s.deleteObject(w, r, bucket, key)
 		}
 	}
 	return errMethodNotAllowed

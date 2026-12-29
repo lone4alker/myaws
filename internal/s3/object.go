@@ -98,6 +98,22 @@ func (s *service) putObject(w http.ResponseWriter, r *http.Request, bucket, key 
 	return nil
 }
 
+// deleteObject returns 204 also for a missing key, as S3 does.
+func (s *service) deleteObject(w http.ResponseWriter, r *http.Request, bucket, key string) error {
+	err := s.meta.update(r.Context(), func(tx *bolt.Tx) error {
+		if !bucketExists(tx, bucket) {
+			return errNoSuchBucket
+		}
+		// shortcut: the blob stays on disk; phase 7 counts references and frees it.
+		return tx.Bucket(tableObjects).Delete(objectKey(bucket, key))
+	})
+	if err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
 // getObject serves GET and HEAD; http.ServeContent handles Range and the conditional headers.
 func (s *service) getObject(w http.ResponseWriter, r *http.Request, bucket, key string) error {
 	var row objectRow

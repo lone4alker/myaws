@@ -1,6 +1,7 @@
 package s3
 
 import (
+	"bytes"
 	"encoding/json"
 	"encoding/xml"
 	"net/http"
@@ -30,6 +31,13 @@ type bucketXML struct {
 func bucketExists(tx *bolt.Tx, name string) bool {
 	b := tx.Bucket(tableBuckets)
 	return b != nil && b.Get([]byte(name)) != nil
+}
+
+// bucketEmpty seeks to "name/", not "name", so keys of bucket "name2" do not count.
+func bucketEmpty(tx *bolt.Tx, name string) bool {
+	prefix := objectKey(name, "")
+	k, _ := tx.Bucket(tableObjects).Cursor().Seek(prefix)
+	return !bytes.HasPrefix(k, prefix)
 }
 
 func (s *service) createBucket(w http.ResponseWriter, r *http.Request, name string) error {
@@ -71,6 +79,9 @@ func (s *service) deleteBucket(w http.ResponseWriter, r *http.Request, name stri
 	err := s.meta.update(r.Context(), func(tx *bolt.Tx) error {
 		if !bucketExists(tx, name) {
 			return errNoSuchBucket
+		}
+		if !bucketEmpty(tx, name) {
+			return errBucketNotEmpty
 		}
 		return tx.Bucket(tableBuckets).Delete([]byte(name))
 	})

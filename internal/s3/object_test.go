@@ -33,6 +33,31 @@ func newBucket(t *testing.T) (http.Handler, string) {
 	return h, dir
 }
 
+type step struct {
+	name, method, path, body string
+	wantStatus               int
+	wantCode                 string
+}
+
+func runSteps(t *testing.T, h http.Handler, steps []step) {
+	t.Helper()
+	for _, st := range steps {
+		t.Run(st.name, func(t *testing.T) {
+			rec := send(h, httptest.NewRequest(st.method, st.path, strings.NewReader(st.body)))
+			if rec.Code != st.wantStatus {
+				t.Fatalf("got %d %s, want %d", rec.Code, rec.Body, st.wantStatus)
+			}
+			if st.wantCode == "" {
+				return
+			}
+			var e errorBody
+			if err := xml.Unmarshal(rec.Body.Bytes(), &e); err != nil || e.Code != st.wantCode {
+				t.Fatalf("got code %q (%v), want %q", e.Code, err, st.wantCode)
+			}
+		})
+	}
+}
+
 func withHeader(k, v string) func(*http.Request) {
 	return func(r *http.Request) { r.Header.Set(k, v) }
 }
@@ -137,6 +162,20 @@ func TestOverwriteAndDefaultType(t *testing.T) {
 			t.Fatalf("got %q %q, want %q %q", rec.Body, rec.Header().Get("Content-Type"), body, defaultType)
 		}
 	}
+}
+
+func TestDeleteObject(t *testing.T) {
+	h, _ := newBucket(t)
+	runSteps(t, h, []step{
+		{"put", "PUT", "/photos/k", "hello", 200, ""},
+		{"delete", "DELETE", "/photos/k", "", 204, ""},
+		{"get after delete", "GET", "/photos/k", "", 404, "NoSuchKey"},
+		{"delete again", "DELETE", "/photos/k", "", 204, ""},
+		{"delete a key never stored", "DELETE", "/photos/never", "", 204, ""},
+		{"missing bucket", "DELETE", "/nope/k", "", 404, "NoSuchBucket"},
+		{"put after delete", "PUT", "/photos/k", "back", 200, ""},
+		{"get after put", "GET", "/photos/k", "", 200, ""},
+	})
 }
 
 func TestKeysRoundTrip(t *testing.T) {

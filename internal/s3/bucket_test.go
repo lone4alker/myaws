@@ -55,6 +55,22 @@ func TestBuckets(t *testing.T) {
 	}
 }
 
+func TestDeleteBucketNotEmpty(t *testing.T) {
+	h := New(t.TempDir(), slog.New(slog.DiscardHandler))
+	runSteps(t, h, []step{
+		{"create photo", "PUT", "/photo", "", 200, ""},
+		{"create photos", "PUT", "/photos", "", 200, ""},
+		{"create photos2", "PUT", "/photos2", "", 200, ""},
+		{"put in photos", "PUT", "/photos/k", "hello", 200, ""},
+		{"put in photos2", "PUT", "/photos2/k", "hello", 200, ""},
+		{"photos is not empty", "DELETE", "/photos", "", 409, "BucketNotEmpty"},
+		{"photo ignores photos/k", "DELETE", "/photo", "", 204, ""},
+		{"delete the object", "DELETE", "/photos/k", "", 204, ""},
+		{"photos ignores photos2/k", "DELETE", "/photos", "", 204, ""},
+		{"photos2 is not empty", "DELETE", "/photos2", "", 409, "BucketNotEmpty"},
+	})
+}
+
 func TestListBuckets(t *testing.T) {
 	h := New(t.TempDir(), slog.New(slog.DiscardHandler))
 	if rec := do(h, "GET", "/"); rec.Code != 200 {

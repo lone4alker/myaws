@@ -1,0 +1,58 @@
+// Package client sends all requests to the myaws gateway; the CLI and the TUI use only this package.
+package client
+
+import (
+	"cmp"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+)
+
+type Client struct {
+	endpoint string
+	hc       *http.Client
+}
+
+// New returns a client for the gateway at endpoint, such as http://127.0.0.1:9001.
+func New(endpoint string, hc *http.Client) *Client {
+	return &Client{endpoint: strings.TrimSuffix(endpoint, "/"), hc: hc}
+}
+
+// Error is an error reply. A HEAD reply has no body, so its Code is empty.
+type Error struct {
+	Status    int
+	Code      string // such as NoSuchKey
+	Message   string
+	RequestID string
+}
+
+func (e *Error) Error() string {
+	msg := cmp.Or(e.Message, http.StatusText(e.Status))
+	if e.Code != "" {
+		msg = e.Code + ": " + msg
+	}
+	return fmt.Sprintf("%s (HTTP %d, request ID %s)", msg, e.Status, e.RequestID)
+}
+
+// do sends req and returns a 2xx response; any other reply becomes an *Error.
+func (c *Client) do(req *http.Request) (*http.Response, error) {
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, err // it already names the method and the URL
+	}
+	if resp.StatusCode < 300 {
+		return resp, nil
+	}
+	defer resp.Body.Close()
+	e := &Error{Status: resp.StatusCode, RequestID: resp.Header.Get("x-amz-request-id")}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	var x struct{ Code, Message string }
+	if xml.Unmarshal(body, &x) == nil {
+		e.Code, e.Message = x.Code, x.Message
+	} else {
+		e.Message = strings.TrimSpace(string(body)) // not S3 XML, such as the text of a 416
+	}
+	return nil, fmt.Errorf("%s %s: %w", req.Method, req.URL.EscapedPath(), e)
+}

@@ -66,7 +66,7 @@ func (m meta) view(ctx context.Context, fn func(*bolt.Tx) error) error {
 }
 
 // open turns a lock wait past timeout into SlowDown, which tells a client that it can try again.
-func (m meta) open(ctx context.Context, fn func(*bolt.DB) error) error {
+func (m meta) open(ctx context.Context, fn func(*bolt.DB) error) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -77,10 +77,11 @@ func (m meta) open(ctx context.Context, fn func(*bolt.DB) error) error {
 	if err != nil {
 		return fmt.Errorf("opening %s: %w", m.path, err)
 	}
+	defer func() { err = errors.Join(err, db.Close()) }() // so a panic in fn also releases the file lock
 	if err := createTables(db); err != nil {
-		return errors.Join(fmt.Errorf("creating the tables in %s: %w", m.path, err), db.Close())
+		return fmt.Errorf("creating the tables in %s: %w", m.path, err)
 	}
-	return errors.Join(fn(db), db.Close())
+	return fn(db)
 }
 
 // createTables writes only when a table is missing: in a new meta.db, or in one from before that table existed.

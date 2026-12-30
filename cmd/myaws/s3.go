@@ -2,11 +2,13 @@ package main
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"mime"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -48,6 +50,8 @@ func newS3(cl func() *client.Client) *cobra.Command {
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			switch {
+			case len(args) == 0 && (versions || in != client.ListInput{}):
+				return errors.New("the flags of ls need a BUCKET")
 			case len(args) == 0:
 				return listBuckets(cmd, cl())
 			case versions:
@@ -85,7 +89,7 @@ func newS3(cl func() *client.Client) *cobra.Command {
 	var opts client.PutOptions
 	put := &cobra.Command{Use: "put FILE BUCKET/KEY", Short: "Upload a file (PutObject, or a multipart upload above 8 MiB)", Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			bucket, key, err := objectArg(args[1])
+			bucket, key, err := targetArg(args[1], filepath.Base(args[0]))
 			if err != nil {
 				return err
 			}
@@ -98,13 +102,16 @@ func newS3(cl func() *client.Client) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if fi.IsDir() { // on Windows, a folder reads as an empty file
+				return fmt.Errorf("%s is a folder: upload one file at a time", args[0])
+			}
 			o := opts
 			o.Type = cmp.Or(o.Type, mime.TypeByExtension(filepath.Ext(args[0])))
 			res, err := cl().Upload(cmd.Context(), bucket, key, f, fi.Size(), o)
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "uploaded %s (%d bytes, ETag %s%s)\n", args[1], fi.Size(), res.ETag, versionText(res))
+			fmt.Fprintf(cmd.OutOrStdout(), "uploaded %s (%d bytes, ETag %s%s)\n", client.Printable(bucket+"/"+key), fi.Size(), res.ETag, versionText(res))
 			return nil
 		}}
 	put.Flags().StringVar(&opts.Type, "type", "", "Content-Type (default: from the file extension)")
@@ -119,7 +126,7 @@ func newS3(cl func() *client.Client) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			bucket, key, err := objectArg(args[1])
+			bucket, key, err := targetArg(args[1], path.Base(srcKey))
 			if err != nil {
 				return err
 			}
@@ -128,7 +135,7 @@ func newS3(cl func() *client.Client) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "copied %s to %s (ETag %s%s)\n", client.Printable(args[0]), client.Printable(args[1]), res.ETag, versionText(res))
+			fmt.Fprintf(cmd.OutOrStdout(), "copied %s to %s (ETag %s%s)\n", client.Printable(args[0]), client.Printable(bucket+"/"+key), res.ETag, versionText(res))
 			return nil
 		}}
 	cp.Flags().StringVar(&copyOpts.Type, "type", "", "new Content-Type; with --type or --meta, the copy gets no metadata of the source")
@@ -276,28 +283,20 @@ func versionText(w client.Written) string {
 }
 
 func download(cmd *cobra.Command, c *client.Client, bucket, key string, opts client.GetOptions, file string) error {
-	body, err := c.GetObject(cmd.Context(), bucket, key, opts)
-	if err != nil {
-		return err // before the create, so a missing key leaves no empty file
-	}
-	defer body.Close()
 	if file == "-" {
-		_, err := io.Copy(cmd.OutOrStdout(), body)
+		body, err := c.GetObject(cmd.Context(), bucket, key, opts)
+		if err != nil {
+			return err
+		}
+		defer body.Close()
+		_, err = io.Copy(cmd.OutOrStdout(), body)
 		return err
 	}
-	f, err := os.Create(file)
+	n, err := c.Download(cmd.Context(), bucket, key, file, true, opts)
 	if err != nil {
 		return err
 	}
-	n, err := io.Copy(f, body)
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		os.Remove(file) // a part of the object must not look like all of it
-		return err
-	}
-	fmt.Fprintf(cmd.OutOrStdout(), "downloaded %s/%s to %s (%d bytes)\n", bucket, client.Printable(key), file, n)
+	fmt.Fprintf(cmd.OutOrStdout(), "downloaded %s/%s to %s (%d bytes)\n", bucket, client.Printable(key), client.Printable(file), n)
 	return nil
 }
 
@@ -305,6 +304,14 @@ func download(cmd *cobra.Command, c *client.Client, bucket, key string, opts cli
 func conditionFlags(cmd *cobra.Command, opts *client.PutOptions) {
 	cmd.Flags().BoolVar(&opts.IfNoneMatch, "if-none-match", false, "write only if the key does not exist (If-None-Match: *)")
 	cmd.Flags().StringVar(&opts.IfMatch, "if-match", "", "write only if the object has this ETag (If-Match)")
+}
+
+// targetArg is objectArg for the target of a write: one that ends in "/" gets name, as in the TUI.
+func targetArg(arg, name string) (bucket, key string, err error) {
+	if strings.HasSuffix(arg, "/") {
+		arg += name
+	}
+	return objectArg(arg)
 }
 
 // objectArg splits "bucket/key"; the key keeps all later slashes.

@@ -45,8 +45,11 @@ func (e *Error) Error() string {
 // ErrUnreachable means that no gateway answers at the endpoint: it does not run, or the address is wrong.
 var ErrUnreachable = errors.New("cannot reach the gateway")
 
-// do sends req and returns a 2xx response; any other reply becomes an *Error.
-func (c *Client) do(req *http.Request) (*http.Response, error) {
+// do takes what request returns, and returns a 2xx response; any other reply becomes an *Error.
+func (c *Client) do(req *http.Request, err error) (*http.Response, error) {
+	if err != nil {
+		return nil, err
+	}
 	resp, err := c.hc.Do(req)
 	if op := (*net.OpError)(nil); errors.As(err, &op) && op.Op == "dial" {
 		return nil, fmt.Errorf("%w at %s: %w", ErrUnreachable, c.endpoint, err)
@@ -64,7 +67,7 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 	if xml.Unmarshal(body, &x) == nil {
 		e.Code, e.Message = x.Code, x.Message
 	} else {
-		e.Message = strings.TrimSpace(string(body)) // not S3 XML, such as the text of a 416
+		e.Message = strings.TrimSpace(string(body)) // not S3 XML, such as a 502 of the gateway
 	}
 	if resp.Header.Get("x-amz-delete-marker") == "true" { // only the headers name the marker, and a HEAD reply has no body
 		e.Message = "version " + Printable(resp.Header.Get(versionHeader)) + " is a delete marker"

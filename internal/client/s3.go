@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -65,11 +66,11 @@ type VersionsInput struct {
 
 // VersionsPage is one page of ListObjectVersions, newest version first for each key.
 type VersionsPage struct {
-	Versions            []Version
-	Prefixes            []string
-	Truncated           bool
+	Versions            []Version `xml:",any"` // the Version and DeleteMarker elements, in list order
+	Prefixes            []string  `xml:"CommonPrefixes>Prefix"`
+	Truncated           bool      `xml:"IsTruncated"`
 	NextKeyMarker       string
-	NextVersionIDMarker string
+	NextVersionIDMarker string `xml:"NextVersionIdMarker"`
 }
 
 // Written is the reply to a PutObject, a multipart upload or a CopyObject.
@@ -122,9 +123,9 @@ func (o PutOptions) setConditions(h http.Header) {
 
 // ListInput selects the keys of one ListObjects page.
 type ListInput struct {
-	Prefix, Delimiter, StartAfter string
-	Token                         string // NextToken of the page before
-	MaxKeys                       int    // 0 means the s3d default, 1000
+	Prefix, Delimiter string
+	Token             string // NextToken of the page before
+	MaxKeys           int    // 0 means the s3d default, 1000
 }
 
 // ListPage is one page of ListObjects.
@@ -170,7 +171,7 @@ func (c *Client) PutObject(ctx context.Context, bucket, key string, body io.Read
 	req.ContentLength = size
 	opts.set(req.Header)
 	opts.setConditions(req.Header)
-	resp, err := c.do(req)
+	resp, err := c.do(req, nil)
 	if err != nil {
 		return Written{}, err
 	}
@@ -208,7 +209,7 @@ func (c *Client) GetObject(ctx context.Context, bucket, key string, opts GetOpti
 	if opts.Range != "" {
 		req.Header.Set("Range", opts.Range)
 	}
-	resp, err := c.do(req)
+	resp, err := c.do(req, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -217,11 +218,7 @@ func (c *Client) GetObject(ctx context.Context, bucket, key string, opts GetOpti
 
 // HeadObject returns the size, ETag, type and metadata of an object, without its bytes; version "" is the latest.
 func (c *Client) HeadObject(ctx context.Context, bucket, key, version string) (Object, error) {
-	req, err := c.objectRequest(ctx, http.MethodHead, bucket, key, versionQuery(version), nil)
-	if err != nil {
-		return Object{}, err
-	}
-	resp, err := c.do(req)
+	resp, err := c.do(c.objectRequest(ctx, http.MethodHead, bucket, key, versionQuery(version), nil))
 	if err != nil {
 		return Object{}, err
 	}
@@ -241,11 +238,7 @@ func (c *Client) HeadObject(ctx context.Context, bucket, key, version string) (O
 // DeleteObject succeeds also for a key that does not exist, as in S3. With versioning, version "" adds a
 // delete marker, and a version ID removes that version for good.
 func (c *Client) DeleteObject(ctx context.Context, bucket, key, version string) (Deleted, error) {
-	req, err := c.objectRequest(ctx, http.MethodDelete, bucket, key, versionQuery(version), nil)
-	if err != nil {
-		return Deleted{}, err
-	}
-	resp, err := c.do(req)
+	resp, err := c.do(c.objectRequest(ctx, http.MethodDelete, bucket, key, versionQuery(version), nil))
 	if err != nil {
 		return Deleted{}, err
 	}
@@ -274,39 +267,15 @@ func (c *Client) PutBucketVersioning(ctx context.Context, bucket, status string)
 
 // ListObjectVersions returns one page of ListObjectVersions.
 func (c *Client) ListObjectVersions(ctx context.Context, bucket string, in VersionsInput) (VersionsPage, error) {
-	q := url.Values{"versions": {""}}
-	for k, v := range map[string]string{"prefix": in.Prefix, "delimiter": in.Delimiter,
-		"key-marker": in.KeyMarker, "version-id-marker": in.VersionIDMarker} {
-		if v != "" {
-			q.Set(k, v)
-		}
+	q := listQuery(url.Values{"versions": {""}}, map[string]string{"prefix": in.Prefix, "delimiter": in.Delimiter,
+		"key-marker": in.KeyMarker, "version-id-marker": in.VersionIDMarker}, in.MaxKeys)
+	var page VersionsPage
+	err := c.getXML(ctx, bucket, q, &page)
+	page.Versions = slices.DeleteFunc(page.Versions, func(v Version) bool { return v.Key == "" }) // ",any" also gets Name, Prefix and such
+	for i, v := range page.Versions {
+		page.Versions[i].DeleteMarker = v.XMLName.Local == "DeleteMarker"
 	}
-	if in.MaxKeys > 0 {
-		q.Set("max-keys", strconv.Itoa(in.MaxKeys))
-	}
-	var out struct {
-		Entries             []Version `xml:",any"` // the Version and DeleteMarker elements, in list order
-		Prefixes            []string  `xml:"CommonPrefixes>Prefix"`
-		Truncated           bool      `xml:"IsTruncated"`
-		NextKeyMarker       string
-		NextVersionIDMarker string `xml:"NextVersionIdMarker"`
-	}
-	if err := c.getXML(ctx, bucket, q, &out); err != nil {
-		return VersionsPage{}, err
-	}
-	page := VersionsPage{Prefixes: out.Prefixes, Truncated: out.Truncated,
-		NextKeyMarker: out.NextKeyMarker, NextVersionIDMarker: out.NextVersionIDMarker}
-	for _, v := range out.Entries {
-		switch v.XMLName.Local {
-		case "DeleteMarker":
-			v.DeleteMarker = true
-		case "Version":
-		default:
-			continue // ",any" also gets Name, Prefix and the other fields of the page
-		}
-		page.Versions = append(page.Versions, v)
-	}
-	return page, nil
+	return page, err
 }
 
 // versionQuery is the ?versionId= of a request for one version; nil asks for the latest one.
@@ -317,18 +286,23 @@ func versionQuery(version string) url.Values {
 	return url.Values{"versionId": {version}}
 }
 
-// ListObjects returns one page of ListObjectsV2.
-func (c *Client) ListObjects(ctx context.Context, bucket string, in ListInput) (ListPage, error) {
-	q := url.Values{"list-type": {"2"}}
-	for k, v := range map[string]string{"prefix": in.Prefix, "delimiter": in.Delimiter,
-		"start-after": in.StartAfter, "continuation-token": in.Token} {
+// listQuery is q with each param that is not empty, and max-keys when it is above 0.
+func listQuery(q url.Values, params map[string]string, maxKeys int) url.Values {
+	for k, v := range params {
 		if v != "" {
 			q.Set(k, v)
 		}
 	}
-	if in.MaxKeys > 0 {
-		q.Set("max-keys", strconv.Itoa(in.MaxKeys))
+	if maxKeys > 0 {
+		q.Set("max-keys", strconv.Itoa(maxKeys))
 	}
+	return q
+}
+
+// ListObjects returns one page of ListObjectsV2.
+func (c *Client) ListObjects(ctx context.Context, bucket string, in ListInput) (ListPage, error) {
+	q := listQuery(url.Values{"list-type": {"2"}}, map[string]string{"prefix": in.Prefix, "delimiter": in.Delimiter,
+		"continuation-token": in.Token}, in.MaxKeys)
 	var page ListPage
 	err := c.getXML(ctx, bucket, q, &page)
 	return page, err
@@ -356,10 +330,7 @@ func (c *Client) objectRequest(ctx context.Context, method, bucket, key string, 
 
 // send sends a request whose reply has no data that the caller needs.
 func (c *Client) send(req *http.Request, err error) error {
-	if err != nil {
-		return err
-	}
-	resp, err := c.do(req)
+	resp, err := c.do(req, err)
 	if err != nil {
 		return err
 	}
@@ -374,10 +345,7 @@ func (c *Client) getXML(ctx context.Context, bucket string, q url.Values, v any)
 
 // sendXML sends a request, decodes its XML reply into v, and returns the reply headers; nil on an error.
 func (c *Client) sendXML(req *http.Request, err error, v any) (http.Header, error) {
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.do(req)
+	resp, err := c.do(req, err)
 	if err != nil {
 		return nil, err
 	}

@@ -9,7 +9,7 @@ type keyMap struct {
 	Upload, Download, Copy, Delete          key.Binding
 	NewBucket, Versions, Versioning         key.Binding
 	Help, Quit, ForceQuit, Yes, Cancel      key.Binding
-	Submit, NextField, Browse               key.Binding
+	Submit, NextField, PrevField, Browse    key.Binding
 }
 
 func newKeys() keyMap {
@@ -37,7 +37,8 @@ func newKeys() keyMap {
 		Yes:        key.NewBinding(key.WithKeys("y")),
 		Cancel:     key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "cancel")),
 		Submit:     key.NewBinding(key.WithKeys("enter")),
-		NextField:  key.NewBinding(key.WithKeys("tab", "shift+tab", "up", "down")),
+		NextField:  key.NewBinding(key.WithKeys("tab", "down")),
+		PrevField:  key.NewBinding(key.WithKeys("shift+tab", "up")),
 		Browse:     key.NewBinding(key.WithKeys("ctrl+o")),
 	}
 }

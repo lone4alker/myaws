@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -41,6 +42,7 @@ func TestStartsServiceOnDemand(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			req := httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body))
+			req.Host = "localhost"
 			rec := httptest.NewRecorder()
 			New(tt.service, start, slog.New(slog.DiscardHandler)).ServeHTTP(rec, req)
 			if rec.Code != tt.wantStatus || (tt.wantBody != "" && rec.Body.String() != tt.wantBody) {
@@ -56,7 +58,7 @@ func TestStartsServiceOnDemand(t *testing.T) {
 
 // TestBuildsAgain runs a service of a temp module: after an edit, the next request reaches the new code.
 func TestBuildsAgain(t *testing.T) {
-	mod := t.TempDir()
+	mod := filepath.Join(t.TempDir(), "with space")
 	main := filepath.Join(mod, "cmd", "echod", "main.go")
 	write := func(body string, mtime time.Time) {
 		t.Helper()
@@ -83,11 +85,15 @@ func main() {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(mod, "go.mod"), []byte("module myaws\n\ngo 1.22\n"), 0o644); err != nil {
-		t.Fatal(err)
+	goMod := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(mod, "go.mod"), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t0 := time.Now().Add(-time.Hour)
 	write("one", t0)
+	goMod("module myaws\n\ngo 1.22\n")
 	t.Chdir(mod)
 	dir := t.TempDir()
 	builds := NewBuilds(dir, slog.New(slog.DiscardHandler))
@@ -106,23 +112,32 @@ func main() {
 		b, _ := io.ReadAll(resp.Body)
 		return string(b), nil
 	}
-	folders := func() int {
+	folders := func() (names []string) {
 		entries, _ := os.ReadDir(dir)
-		return len(entries)
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		return names
 	}
 
 	if got, err := get(); err != nil || got != "one" {
 		t.Fatalf("first request: got %q (%v), want one", got, err)
 	}
-	if got, _ := get(); got != "one" || folders() != 1 {
-		t.Fatalf("no edit: got %q and %d build folders, want one and 1", got, folders())
+	first := folders()
+	if got, _ := get(); got != "one" || len(first) != 1 || !slices.Equal(folders(), first) {
+		t.Fatalf("no edit: got %q from the build folders %v, want one from %v", got, folders(), first)
 	}
 	write("two", t0.Add(time.Second))
 	if got, err := get(); err != nil || got != "two" {
 		t.Fatalf("after an edit: got %q (%v), want two", got, err)
 	}
-	if n := folders(); n != 1 {
-		t.Fatalf("%d build folders after the new build, want 1: the old build stays", n)
+	second := folders()
+	if len(second) != 1 || slices.Equal(second, first) {
+		t.Fatalf("build folders %v after the new build, want one new folder in place of %v", second, first)
+	}
+	goMod("module myaws\n\ngo 1.22\n\n// a comment\n")
+	if got, err := get(); err != nil || got != "two" || slices.Equal(folders(), second) {
+		t.Fatalf("after an edit of go.mod: got %q (%v) from %v, want a new build", got, err, folders())
 	}
 	write("three` + nope + `", t0.Add(2*time.Second)) // does not compile: nope is not defined
 	if _, err := get(); err == nil || !strings.Contains(err.Error(), "building service echo") {

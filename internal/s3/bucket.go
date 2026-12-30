@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"encoding/xml"
+	"io"
 	"net/http"
 	"time"
 
@@ -48,15 +49,17 @@ func (s *service) createBucket(w http.ResponseWriter, r *http.Request, name stri
 	if !validBucketName(name) {
 		return errInvalidBucketName
 	}
+	var cfg struct { // s3d has no regions, so it ignores a LocationConstraint
+		XMLName xml.Name `xml:"CreateBucketConfiguration"`
+	}
+	if err := xml.NewDecoder(io.LimitReader(r.Body, maxConfigBody)).Decode(&cfg); err != nil && err != io.EOF {
+		return errMalformedXML // io.EOF: no body
+	}
 	err := s.meta.update(r.Context(), func(tx *bolt.Tx) error {
 		if bucketExists(tx, name) {
 			return errBucketAlreadyOwnedByYou
 		}
-		v, err := json.Marshal(bucketRow{Created: time.Now().UTC()})
-		if err != nil {
-			return err
-		}
-		return tx.Bucket(tableBuckets).Put([]byte(name), v)
+		return putJSON(tx, tableBuckets, []byte(name), bucketRow{Created: time.Now().UTC()})
 	})
 	if err != nil {
 		return err
@@ -76,25 +79,21 @@ func (s *service) headBucket(r *http.Request, name string) error {
 
 // deleteBucket also drops the uploads in progress: no ListMultipartUploads exists to find them later.
 func (s *service) deleteBucket(w http.ResponseWriter, r *http.Request, name string) error {
-	var freed bool
-	err := s.meta.update(r.Context(), func(tx *bolt.Tx) error {
+	err := s.commit(r.Context(), func(tx *bolt.Tx) (bool, error) {
 		if !bucketExists(tx, name) {
-			return errNoSuchBucket
+			return false, errNoSuchBucket
 		}
 		if !bucketEmpty(tx, name) {
-			return errBucketNotEmpty
+			return false, errBucketNotEmpty
 		}
-		var err error
-		if freed, err = dropUploads(tx, objectKey(name, "")); err != nil {
-			return err
+		freed, err := dropUploads(tx, objectKey(name, ""))
+		if err != nil {
+			return false, err
 		}
-		return tx.Bucket(tableBuckets).Delete([]byte(name))
+		return freed, tx.Bucket(tableBuckets).Delete([]byte(name))
 	})
 	if err != nil {
 		return err
-	}
-	if freed {
-		s.collect(r.Context())
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
@@ -112,9 +111,5 @@ func (s *service) listBuckets(w http.ResponseWriter, r *http.Request) error {
 			return nil
 		})
 	})
-	if err != nil {
-		return err
-	}
-	writeXML(w, http.StatusOK, res)
-	return nil
+	return reply(w, err, res)
 }

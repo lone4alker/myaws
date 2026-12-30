@@ -196,7 +196,7 @@ func TestErrors(t *testing.T) {
 		{"HEAD has no error body", headErr, 404, ""},
 		{"bad bucket name", c.CreateBucket(ctx, "Bad_Name"), 400, "InvalidBucketName"},
 		{"bucket not empty", c.DeleteBucket(ctx, "photos"), 409, "BucketNotEmpty"},
-		{"range past the end", rangeErr, 416, ""},
+		{"range past the end", rangeErr, 416, "InvalidRange"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

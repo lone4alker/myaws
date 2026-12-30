@@ -92,7 +92,9 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, nil
 	case viewMsg:
-		a.viewing, a.viewer = true, newViewer(msg, a.keys, a.rows())
+		if e, _ := a.browser.selected(); a.browser.bucket == msg.bucket && e.key == msg.key && e.version == msg.version {
+			a.viewing, a.viewer = true, newViewer(msg, a.keys, a.rows())
+		} // else the user moved on, and d and c in the viewer act on the selected row
 	case doneMsg:
 		if e, ok := a.browser.selected(); ok && a.viewing {
 			msg.focus = e.key // d and c in the viewer act on the selected row: keep it on the viewed object
@@ -115,7 +117,7 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil // the reply came first: the upload is over
 		}
 		a.dialog.progress = msg.progress
-		if !a.quitting {
+		if !a.quitting && a.browser.confirm == nil {
 			a.browser.setStatus(info, fmt.Sprintf("uploading %s… %d%%", client.Printable(msg.target), msg.percent()))
 		}
 		return a, waitProgress(msg.ch)

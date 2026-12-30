@@ -10,6 +10,16 @@ import (
 	"time"
 )
 
+// getXML returns the 200 reply of a GET as a T.
+func getXML[T any](t *testing.T, h http.Handler, path string) (v T) {
+	t.Helper()
+	rec := do(h, http.MethodGet, path)
+	if err := xml.Unmarshal(rec.Body.Bytes(), &v); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("GET %s: got %d (%v) %s", path, rec.Code, err, rec.Body)
+	}
+	return v
+}
+
 func do(h http.Handler, method, path string) *httptest.ResponseRecorder {
 	return send(h, httptest.NewRequest(method, path, nil))
 }
@@ -20,11 +30,14 @@ func TestBuckets(t *testing.T) {
 		{"head on a new database", "HEAD", "/photos", "", 404, ""},
 		{"create", "PUT", "/photos", "", 200, ""},
 		{"create again", "PUT", "/photos", "", 409, "BucketAlreadyOwnedByYou"},
+		{"create with broken XML", "PUT", "/books", "<CreateBucketConfiguration", 400, "MalformedXML"},
+		{"create with a configuration", "PUT", "/books", "<CreateBucketConfiguration/>", 200, ""},
+		{"delete that bucket", "DELETE", "/books", "", 204, ""},
 		{"bad name", "PUT", "/Bad_Name", "", 400, "InvalidBucketName"},
 		{"head", "HEAD", "/photos", "", 200, ""},
 		{"delete missing", "DELETE", "/nope", "", 404, "NoSuchBucket"},
 		{"method not allowed", "POST", "/", "", 405, "MethodNotAllowed"},
-		{"subresource", "PUT", "/books?acl", "", 501, "NotImplemented"},
+
 		{"delete", "DELETE", "/photos", "", 204, ""},
 		{"head after delete", "HEAD", "/photos", "", 404, ""},
 		{"create after delete", "PUT", "/photos", "", 200, ""},
@@ -57,13 +70,8 @@ func TestListBuckets(t *testing.T) {
 			t.Fatalf("PUT /%s: got %d %s", b, rec.Code, rec.Body)
 		}
 	}
-	rec := do(h, "GET", "/")
-	var res listAllMyBucketsResult
-	if err := xml.Unmarshal(rec.Body.Bytes(), &res); err != nil {
-		t.Fatalf("%v\n%s", err, rec.Body)
-	}
 	var names []string
-	for _, b := range res.Buckets {
+	for _, b := range getXML[listAllMyBucketsResult](t, h, "/").Buckets {
 		names = append(names, b.Name)
 		if _, err := time.Parse(timeFormat, b.CreationDate); err != nil {
 			t.Fatalf("bucket %s: %v", b.Name, err)

@@ -13,6 +13,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +34,7 @@ type objectRow struct {
 	ETag     string            `json:"etag"`
 	Type     string            `json:"type"`
 	Meta     map[string]string `json:"meta,omitempty"`
+	Headers  map[string]string `json:"headers,omitempty"` // of storedHeaders
 	Modified time.Time         `json:"modified"`
 	Version  string            `json:"version,omitempty"` // the version ID; empty is the null version
 	Seq      uint64            `json:"seq,omitempty"`     // orders the versions of a key; 0 in a row from before versioning
@@ -49,9 +51,6 @@ func decodeRow(v []byte) (objectRow, error) {
 // putObject is PutObject: an early check, the body into a temp blob, then the commit checks again.
 func (s *service) putObject(w http.ResponseWriter, r *http.Request, bucket, key string) error {
 	ctx := r.Context()
-	if err := checkKey(key); err != nil {
-		return err
-	}
 	wantMD5, err := checkBody(r)
 	if err != nil {
 		return err
@@ -70,30 +69,22 @@ func (s *service) putObject(w http.ResponseWriter, r *http.Request, bucket, key 
 	}
 	defer tb.remove() // no-op once place has moved it
 	row := objectRow{Blob: tb.hash, Size: tb.size, ETag: hex.EncodeToString(tb.md5),
-		Type: cmp.Or(r.Header.Get("Content-Type"), defaultType), Meta: meta, Modified: time.Now().UTC()}
-	var (
-		freed bool
-		state string
-	)
-	err = s.meta.update(ctx, func(tx *bolt.Tx) error {
+		Type: cmp.Or(r.Header.Get("Content-Type"), defaultType), Meta: meta, Headers: storedHeaders(r.Header), Modified: time.Now().UTC()}
+	var state string
+	err = s.commit(ctx, func(tx *bolt.Tx) (_ bool, err error) {
 		if err := checkWrite(tx, bucket, key, r.Header); err != nil { // a DeleteBucket or a PUT can win while the body arrives
-			return err
+			return false, err
 		}
-		var err error
 		if state, err = versioning(tx, bucket); err != nil {
-			return err
+			return false, err
 		}
 		if err := s.blobs.place(ctx, tb); err != nil {
-			return err
+			return false, err
 		}
-		freed, err = putLatest(tx, bucket, key, state, &row)
-		return err
+		return putLatest(tx, bucket, key, state, &row)
 	})
 	if err != nil {
 		return err
-	}
-	if freed {
-		s.collect(ctx)
 	}
 	w.Header().Set("ETag", `"`+row.ETag+`"`)
 	setVersion(w.Header(), state, row)
@@ -106,12 +97,19 @@ func (s *service) deleteObject(w http.ResponseWriter, r *http.Request, bucket, k
 	var (
 		row   objectRow
 		state string
-		freed bool
 	)
-	err := s.meta.update(r.Context(), func(tx *bolt.Tx) error {
-		var err error
+	err := s.commit(r.Context(), func(tx *bolt.Tx) (freed bool, err error) {
 		if state, err = versioning(tx, bucket); err != nil {
-			return err
+			return false, err
+		}
+		if match := r.Header.Get("If-Match"); match != "" { // S3 checks only the latest version, also with an id
+			cur, err := latest(tx, bucket, key)
+			if err != nil {
+				return false, err
+			}
+			if cur.Marker || !etagMatches(match, cur.ETag) {
+				return false, errPreconditionFailed
+			}
 		}
 		switch {
 		case id != "":
@@ -122,13 +120,10 @@ func (s *service) deleteObject(w http.ResponseWriter, r *http.Request, bucket, k
 			row = objectRow{Marker: true, Modified: time.Now().UTC()}
 			freed, err = putLatest(tx, bucket, key, state, &row)
 		}
-		return err
+		return freed, err
 	})
 	if err != nil {
 		return err
-	}
-	if freed {
-		s.collect(r.Context())
 	}
 	h := w.Header()
 	switch {
@@ -162,29 +157,34 @@ func (s *service) getObject(w http.ResponseWriter, r *http.Request, bucket, key,
 		return fmt.Errorf("opening the blob of %s/%s: %w", bucket, key, err)
 	}
 	defer f.Close()
+	switch rng := r.Header.Get("Range"); {
+	case rng == "":
+	case !strings.HasPrefix(rng, "bytes=") || strings.Contains(rng, ","):
+		r = r.Clone(r.Context()) // S3 serves one byte range, so send the whole object
+		r.Header.Del("Range")
+	case row.Size == 0:
+		return errInvalidRange // ServeContent would send a 200
+	}
 	h := w.Header()
 	h.Set("ETag", `"`+row.ETag+`"`)
 	h.Set("Content-Type", row.Type)
+	h.Set("Content-Length", strconv.FormatInt(row.Size, 10)) // ServeContent leaves it out when Content-Encoding is set
+	for name, v := range row.Headers {
+		h.Set(name, v)
+	}
 	for name, v := range row.Meta {
 		h.Set(metaPrefix+name, v)
 	}
-	if strings.Contains(r.Header.Get("Range"), ",") {
-		r = r.Clone(r.Context()) // S3 serves one range, so send the whole object
-		r.Header.Del("Range")
-	}
-	http.ServeContent(w, r, "", row.Modified, f)
-	return nil
+	cw := &contentWriter{ResponseWriter: w}
+	http.ServeContent(cw, r, "", row.Modified, f)
+	return cw.err
 }
 
 // readVersion returns an object version and sets its version headers in h. A delete marker is an error:
 // NoSuchKey when it is the latest version, MethodNotAllowed when id names it.
-func (s *service) readVersion(ctx context.Context, h http.Header, bucket, key, id string) (objectRow, error) {
-	var (
-		row   objectRow
-		state string
-	)
-	err := s.meta.view(ctx, func(tx *bolt.Tx) error {
-		var err error
+func (s *service) readVersion(ctx context.Context, h http.Header, bucket, key, id string) (row objectRow, err error) {
+	var state string
+	err = s.meta.view(ctx, func(tx *bolt.Tx) (err error) {
 		if state, err = versioning(tx, bucket); err != nil {
 			return err
 		}
@@ -207,6 +207,7 @@ func (s *service) readVersion(ctx context.Context, h http.Header, bucket, key, i
 		return row, errNoSuchKey
 	}
 	h.Set("Last-Modified", row.Modified.Format(http.TimeFormat))
+	h.Set("Allow", "DELETE")
 	return row, errMethodNotAllowed
 }
 
@@ -215,11 +216,9 @@ func getRow(tx *bolt.Tx, bucket, key string) (objectRow, error) {
 	if !bucketExists(tx, bucket) {
 		return objectRow{}, errNoSuchBucket
 	}
-	v := tx.Bucket(tableObjects).Get(objectKey(bucket, key))
-	if v == nil {
-		return objectRow{}, errNoSuchKey
-	}
-	return decodeRow(v)
+	var row objectRow
+	err := getJSON(tx, tableObjects, objectKey(bucket, key), &row, errNoSuchKey)
+	return row, err
 }
 
 // checkWrite applies If-None-Match: * and If-Match; only the check in the commit transaction is final.
@@ -230,64 +229,58 @@ func checkWrite(tx *bolt.Tx, bucket, key string, h http.Header) error {
 	}
 	row, err := getRow(tx, bucket, key)
 	switch {
-	case err == errNoSuchKey && match != "":
-		return errNoSuchKey // If-Match needs an object
-	case err == errNoSuchKey:
-		return nil
+	case err == errNoSuchKey && match == "":
+		return nil // only If-Match needs an object
 	case err != nil:
 		return err
-	case noneMatch == "*":
-		return errPreconditionFailed
-	case match != "" && match != "*" && strings.Trim(match, `"`) != row.ETag:
+	case noneMatch == "*", match != "" && !etagMatches(match, row.ETag):
 		return errPreconditionFailed
 	}
 	return nil
 }
 
-// checkBody checks the body headers of a PUT before the first body read, and returns the Content-MD5.
+// etagMatches tells if an If-Match header names etag.
+func etagMatches(header, etag string) bool { return header == "*" || strings.Trim(header, `"`) == etag }
+
+// storedHeaders returns the headers that S3 keeps with an object and sends back; Content-Type has its own field.
+func storedHeaders(h http.Header) map[string]string {
+	m := map[string]string{}
+	for _, name := range []string{"Cache-Control", "Content-Disposition", "Content-Encoding", "Content-Language", "Expires"} {
+		if v := h.Get(name); v != "" {
+			m[name] = v
+		}
+	}
+	return m
+}
+
+// checkBody checks the body headers of a PUT before the first body read, and returns the Content-MD5; empty means none.
 func checkBody(r *http.Request) ([]byte, error) {
+	sum, err := base64.StdEncoding.DecodeString(r.Header.Get("Content-MD5"))
 	switch {
 	case r.ContentLength < 0:
 		return nil, errMissingContentLength
 	case r.ContentLength > maxObjectSize:
 		return nil, errEntityTooLarge
+	case err != nil || len(sum) != 0 && len(sum) != md5.Size:
+		return nil, errInvalidDigest
 	}
-	return contentMD5(r.Header)
+	return sum, nil
 }
 
 // receive writes the body to a temp blob and checks its length and MD5; on error it leaves no blob.
 func (s *service) receive(r *http.Request, wantMD5 []byte) (tempBlob, error) {
 	tb, err := s.blobs.write(r.Context(), r.Body)
-	if errors.Is(err, io.ErrUnexpectedEOF) {
-		return tempBlob{}, errIncompleteBody
-	}
-	if err != nil {
-		return tempBlob{}, err
-	}
 	switch {
-	case tb.size != r.ContentLength:
+	case errors.Is(err, io.ErrUnexpectedEOF), err == nil && tb.size != r.ContentLength:
 		err = errIncompleteBody
-	case wantMD5 != nil && !bytes.Equal(wantMD5, tb.md5):
+	case err == nil && len(wantMD5) > 0 && !bytes.Equal(wantMD5, tb.md5):
 		err = errBadDigest
 	}
 	if err != nil {
-		tb.remove()
+		tb.remove() // no-op after a failed write
 		return tempBlob{}, err
 	}
 	return tb, nil
-}
-
-// contentMD5 decodes the base64 Content-MD5 header; nil means no header.
-func contentMD5(h http.Header) ([]byte, error) {
-	v := h.Get("Content-MD5")
-	if v == "" {
-		return nil, nil
-	}
-	b, err := base64.StdEncoding.DecodeString(v)
-	if err != nil || len(b) != md5.Size {
-		return nil, errInvalidDigest
-	}
-	return b, nil
 }
 
 // userMeta reads the x-amz-meta-* headers; S3 keeps their names in lowercase.
@@ -295,13 +288,10 @@ func userMeta(h http.Header) (map[string]string, error) {
 	m := make(map[string]string)
 	size := 0
 	for k, vs := range h {
-		name, ok := strings.CutPrefix(strings.ToLower(k), metaPrefix)
-		if !ok || name == "" {
-			continue
+		if name, ok := strings.CutPrefix(strings.ToLower(k), metaPrefix); ok && name != "" {
+			m[name] = strings.Join(vs, ",")
+			size += len(name) + len(m[name])
 		}
-		v := strings.Join(vs, ",")
-		size += len(name) + len(v)
-		m[name] = v
 	}
 	if size > maxMetaSize {
 		return nil, errMetadataTooLarge

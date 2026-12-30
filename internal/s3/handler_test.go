@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -38,20 +39,47 @@ func TestSplitPath(t *testing.T) {
 	}
 }
 
+// TestAllow sends each method to each kind of resource: a 405 must name the methods that get another status.
+func TestAllow(t *testing.T) {
+	h, _ := newBucket(t)
+	for _, path := range []string{"/", "/photos", "/photos/k", "/photos?versioning", "/photos/k?uploadId=x", "/photos/k?versionId=null"} {
+		var allow string
+		var works []string
+		for _, m := range []string{"DELETE", "GET", "HEAD", "POST", "PUT"} {
+			if rec := do(h, m, path); rec.Code == http.StatusMethodNotAllowed {
+				allow = rec.Header().Get("Allow")
+			} else {
+				works = append(works, m)
+			}
+		}
+		if want := strings.Join(works, ", "); allow != want {
+			t.Errorf("%s: got Allow %q, want %q", path, allow, want)
+		}
+	}
+}
+
 func TestNotImplemented(t *testing.T) {
 	tests := []struct {
-		method, path string
-		wantBody     bool
+		method, path, header string
+		wantBody             bool
 	}{
-		{http.MethodGet, "/photos", true},
-		{http.MethodPost, "/photos?uploads", true},
-		{http.MethodPut, "/photos/k?tagging", true},
-		{http.MethodHead, "/photos/k?acl", false},
+		{http.MethodGet, "/photos", "", true},
+		{http.MethodPost, "/photos?uploads", "", true},
+		{http.MethodPut, "/photos/k?tagging", "", true},
+		{http.MethodHead, "/photos/k?acl", "", false},
+		{http.MethodPut, "/photos/k", "x-amz-content-sha256", true}, // an aws-chunked body has its own framing
+		{http.MethodPut, "/photos/k", "x-amz-checksum-crc32", true},
+		{http.MethodPut, "/photos/k", "x-amz-server-side-encryption", true},
+		{http.MethodPut, "/photos/k", "x-amz-copy-source-if-match", true},
 	}
 	h := New(t.TempDir(), slog.New(slog.DiscardHandler))
 	for _, tt := range tests {
-		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
-			rec := do(h, tt.method, tt.path)
+		t.Run(tt.method+" "+tt.path+" "+tt.header, func(t *testing.T) {
+			r := httptest.NewRequest(tt.method, tt.path, nil)
+			if tt.header != "" {
+				r.Header.Set(tt.header, "x")
+			}
+			rec := send(h, r)
 			id := rec.Header().Get("x-amz-request-id")
 			if rec.Code != http.StatusNotImplemented || id == "" {
 				t.Fatalf("got %d with request ID %q, want 501 with an ID", rec.Code, id)

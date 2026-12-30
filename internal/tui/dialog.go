@@ -106,6 +106,8 @@ func (d dialog) Update(msg tea.Msg) (dialog, tea.Cmd) {
 			return d, nil // wait for the reply
 		case key.Matches(k, d.keys.NextField):
 			return d.focusOn((d.focus + 1) % len(d.inputs)), nil
+		case key.Matches(k, d.keys.PrevField):
+			return d.focusOn((d.focus + len(d.inputs) - 1) % len(d.inputs)), nil
 		case key.Matches(k, d.keys.Browse) && d.kind == uploadDialog:
 			return d, func() tea.Msg { return openPickerMsg{} }
 		case key.Matches(k, d.keys.Submit):

@@ -17,9 +17,10 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-// checkRefs checks that counts equal rows, rows have blobs, blobs have counts, and tableGC and tmp/ are empty.
+// checkRefs checks that counts equal rows, rows have blobs, blobs have counts, and tableGC and tmp/ are empty; then the version rules.
 func checkRefs(t *testing.T, dir string) {
 	t.Helper()
+	checkLatest(t, dir)
 	rows, refs := map[string]uint64{}, map[string]uint64{}
 	queued := 0
 	m := meta{path: filepath.Join(dir, "meta.db"), timeout: 5 * time.Second}
@@ -84,9 +85,7 @@ func TestRefCounts(t *testing.T) {
 			t.Fatalf("%s: got %d %s", st.name, rec.Code, rec.Body)
 		}
 		checkRefs(t, dir)
-		if got := files(t, filepath.Join(dir, "blobs")); len(got) != st.wantBlobs {
-			t.Fatalf("%s: got blobs %v, want %d", st.name, got, st.wantBlobs)
-		}
+		wantFiles(t, filepath.Join(dir, "blobs"), st.wantBlobs, st.name)
 	}
 	if rec := do(h, http.MethodGet, "/photos/c"); rec.Body.String() != "two" {
 		t.Fatalf("GET /photos/c: got %d %q", rec.Code, rec.Body)
@@ -126,7 +125,6 @@ func FuzzRefCounts(f *testing.F) {
 				t.Fatalf("op %#x: got %d %s", op, rec.Code, rec.Body)
 			}
 			checkRefs(t, dir)
-			checkLatest(t, dir)
 		}
 	})
 }

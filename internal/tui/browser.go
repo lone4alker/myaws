@@ -38,13 +38,7 @@ type confirmation struct {
 
 // versioningText is a versioning state in words.
 func versioningText(status string) string {
-	switch status {
-	case client.VersioningEnabled:
-		return "on"
-	case client.VersioningSuspended:
-		return "suspended"
-	}
-	return "off"
+	return cmp.Or(map[string]string{client.VersioningEnabled: "on", client.VersioningSuspended: "suspended"}[status], "off")
 }
 
 type statusKind int
@@ -105,47 +99,18 @@ func (b browser) resize(rows int) browser {
 
 func (b browser) Update(msg tea.Msg) (browser, tea.Cmd) {
 	switch msg.(type) {
-	case bucketsMsg, listedMsg, listedVersionsMsg, versioningMsg, headMsg, viewMsg, doneMsg, createdMsg:
+	case listedMsg, versioningMsg, headMsg, viewMsg, doneMsg, createdMsg:
 		if b.offline {
 			b.setStatus(ok, "✓ the gateway answers again")
 		}
 		b.offline = false
 	}
 	switch msg := msg.(type) {
-	case bucketsMsg:
-		if b.bucket != "" {
-			break // the user opened a bucket before the reply came
-		}
-		es := make([]entry, len(msg.buckets))
-		for i, bk := range msg.buckets {
-			es[i] = entry{name: bk.Name, key: bk.Name, dir: true, time: bk.Created}
-		}
-		b.setEntries(es)
 	case listedMsg:
-		if msg.bucket != b.bucket || msg.prefix != b.prefix || b.versions {
-			break // a reply for a folder or a view that the user has left
+		if msg.bucket != b.bucket || msg.prefix != b.prefix || msg.versions != b.versions {
+			break // a reply for a list that the user has left
 		}
-		var es []entry
-		for _, p := range msg.page.Prefixes {
-			es = append(es, entry{name: strings.TrimPrefix(p, b.prefix), key: p, dir: true})
-		}
-		for _, o := range msg.page.Objects {
-			es = append(es, entry{name: strings.TrimPrefix(o.Key, b.prefix), key: o.Key, size: o.Size, etag: o.ETag, time: o.LastModified})
-		}
-		b.setEntries(es)
-	case listedVersionsMsg:
-		if msg.bucket != b.bucket || msg.prefix != b.prefix || !b.versions {
-			break
-		}
-		var es []entry
-		for _, p := range msg.page.Prefixes {
-			es = append(es, entry{name: strings.TrimPrefix(p, b.prefix), key: p, dir: true})
-		}
-		for _, v := range msg.page.Versions {
-			es = append(es, entry{name: strings.TrimPrefix(v.Key, b.prefix), key: v.Key, size: v.Size, etag: v.ETag,
-				time: v.LastModified, version: v.VersionID, marker: v.DeleteMarker, latest: v.Latest})
-		}
-		b.setEntries(es)
+		b.setEntries(msg.entries)
 	case versioningMsg:
 		if msg.bucket != b.bucket {
 			break
@@ -277,20 +242,18 @@ func (b browser) key(msg tea.KeyMsg) (browser, tea.Cmd) {
 			b.setStatus(info, "open a bucket to turn its versioning on or off")
 			break
 		}
-		b.confirm = &confirmation{versioning: client.VersioningEnabled}
-		ask := "Turn on versioning of %s? Later you can only suspend it."
+		status, ask := client.VersioningEnabled, "Turn on versioning of %s? Later you can only suspend it."
 		if b.versioning == client.VersioningEnabled {
-			b.confirm.versioning = client.VersioningSuspended
-			ask = "Suspend versioning of %s? The old versions stay."
+			status, ask = client.VersioningSuspended, "Suspend versioning of %s? The old versions stay."
 		}
 		b.setStatus(bad, fmt.Sprintf(ask, client.Printable(b.bucket)))
+		b.confirm = &confirmation{versioning: status}
 	case key.Matches(msg, b.keys.Delete):
 		switch {
 		case !selected:
 		case e.dir && b.bucket != "":
 			b.setStatus(bad, "a folder is only a key prefix: delete the objects in it")
 		default:
-			b.confirm = &confirmation{e: e}
 			ask := fmt.Sprintf("Delete object %s?", client.Printable(e.name))
 			switch {
 			case b.bucket == "":
@@ -301,6 +264,7 @@ func (b browser) key(msg tea.KeyMsg) (browser, tea.Cmd) {
 				ask = fmt.Sprintf("Delete version %s of %s for good?", client.Printable(e.version), client.Printable(e.name))
 			}
 			b.setStatus(bad, ask)
+			b.confirm = &confirmation{e: e}
 		}
 	}
 	return b, nil
@@ -331,7 +295,8 @@ func (b *browser) setEntries(es []entry) {
 	b.cur = b.cur.fit(len(es), b.rows)
 }
 
-func (b *browser) setStatus(k statusKind, s string) { b.kind, b.status = k, s }
+// setStatus also drops the question that it replaces: y must not answer a question that the footer does not show.
+func (b *browser) setStatus(k statusKind, s string) { b.kind, b.status, b.confirm = k, s, nil }
 
 func (b browser) selected() (entry, bool) {
 	if len(b.entries) == 0 {
@@ -353,18 +318,12 @@ func (b browser) title() string {
 
 // where is the footer text: the position of the selected row and its full name.
 func (b browser) where() (string, string) {
-	e, ok := b.selected()
-	if !ok && b.bucket == "" {
-		return "0/0", "buckets"
+	e, _ := b.selected()
+	name := b.bucket + "/" + cmp.Or(e.key, b.prefix)
+	if b.bucket == "" {
+		name = cmp.Or(e.key, "buckets")
 	}
-	if !ok {
-		return "0/0", client.Printable(b.bucket + "/" + b.prefix)
-	}
-	name := e.key
-	if b.bucket != "" {
-		name = b.bucket + "/" + e.key
-	}
-	return fmt.Sprintf("%d/%d", b.cur.i+1, len(b.entries)), client.Printable(name)
+	return fmt.Sprintf("%d/%d", min(b.cur.i+1, len(b.entries)), len(b.entries)), client.Printable(name)
 }
 
 // lines is the list pane, w cells wide.
@@ -380,52 +339,38 @@ func (b browser) lines(w int, active bool) []string {
 	default:
 		return note("No objects here. Press u to upload a file.", w)
 	}
-	// cols gives the columns after the name: Created for a bucket; Size and Modified for an object, and Version.
-	cols := func(vs ...any) string {
+	// cols gives the columns after the name: all three for a version, no version for an object, only the time for a bucket.
+	cols := func(version, size, when string) string {
 		switch {
 		case w < 34:
 			return "" // too narrow: names only
 		case b.bucket == "":
-			return fmt.Sprintf("%8s", vs...)
+			return fmt.Sprintf("%8s", when)
 		case b.versions && w >= 50:
-			return fmt.Sprintf("  %-8s  %10s  %8s", vs...) // the leading gap: a left-aligned ID must not touch a long name
+			return fmt.Sprintf("  %-8s  %10s  %8s", version, size, when) // the leading gap: a left-aligned ID must not touch a long name
 		case b.versions:
-			return fmt.Sprintf("  %-8s  %10s", vs[:2]...) // no room for Modified: the ID tells the versions apart
+			return fmt.Sprintf("  %-8s  %10s", version, size) // no room for the time: the ID tells the versions apart
 		}
-		return fmt.Sprintf("%10s  %8s", vs...)
+		return fmt.Sprintf("%10s  %8s", size, when)
 	}
-	out := []string{header("Name", cols("Size", "Modified"), w)}
-	switch {
-	case b.bucket == "":
-		out[0] = header("Name", cols("Created"), w)
-	case b.versions:
-		out[0] = header("Name", cols("Version", "Size", "Modified"), w)
+	when := "Modified"
+	if b.bucket == "" {
+		when = "Created"
 	}
-	now := time.Now()
+	out, now := []string{header("Name", cols("Version", "Size", when), w)}, time.Now()
 	for i := b.cur.top; i < min(b.cur.top+b.rows, len(b.entries)); i++ {
 		e := b.entries[i]
-		var meta string
-		name := client.Printable(e.name)
+		name, size, when := client.Printable(e.name), humanSize(e.size), ago(e.time, now)
 		switch {
-		case b.bucket == "":
-			meta = cols(ago(e.time, now))
-		case e.dir && b.versions:
-			meta = cols("", "—", "—")
-		case e.dir:
-			meta = cols("—", "—")
-		case b.versions:
-			size := humanSize(e.size)
-			if e.marker {
-				size = "deleted"
-			}
-			if !e.latest {
-				name = "  " + name // an older version sits under the latest one
-			}
-			meta = cols(client.Printable(e.version), size, ago(e.time, now))
-		default:
-			meta = cols(humanSize(e.size), ago(e.time, now))
+		case e.dir && b.bucket != "":
+			size, when = "—", "—"
+		case e.marker:
+			size = "deleted"
 		}
-		out = append(out, row(name, meta, w, i == b.cur.i, active))
+		if e.version != "" && !e.latest {
+			name = "  " + name // an older version sits under the latest one
+		}
+		out = append(out, row(name, cols(client.Printable(e.version), size, when), w, i == b.cur.i, active))
 	}
 	return out
 }
@@ -459,10 +404,7 @@ func (b browser) details(w int) (string, []string) {
 		}
 		return "Delete marker", append(append(lines, field("Created", when(e.time)), ""), note(text, w)...)
 	}
-	lines = append(lines,
-		field("Size", fmt.Sprintf("%s (%d bytes)", humanSize(e.size), e.size)),
-		field("Modified", when(e.time)),
-	)
+	lines = append(lines, field("Size", fmt.Sprintf("%s (%d bytes)", humanSize(e.size), e.size)), field("Modified", when(e.time)))
 	lines = append(append(lines, longField("ETag", p(e.etag), w)...), "")
 	o := b.head.obj
 	if b.head.bucket != b.bucket || b.head.key != e.key || b.head.version != e.version {

@@ -23,13 +23,15 @@ func TestCopyObject(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPut, "/photos/a%20b", strings.NewReader("hello"))
 	r.Header.Set("Content-Type", "text/plain")
 	r.Header.Set("x-amz-meta-color", "blue")
+	r.Header.Set("Cache-Control", "max-age=60")
 	if rec := send(h, r); rec.Code != http.StatusOK {
 		t.Fatalf("PUT: got %d %s", rec.Code, rec.Body)
 	}
 	for _, st := range []headerStep{
 		{step{"copy", "PUT", "/photos/b", "", 200, ""}, map[string]string{copySource: "photos/a%20b"}},
+		{step{"copy keeps the headers of the source", "PUT", "/photos/kept", "", 200, ""}, map[string]string{copySource: "photos/b", "Cache-Control": "no-store"}},
 		{step{"copy to another bucket with new metadata", "PUT", "/photos2/c", "", 200, ""}, map[string]string{copySource: "/photos/a%20b",
-			"x-amz-metadata-directive": "REPLACE", "Content-Type": "image/png", "x-amz-meta-size": "big"}},
+			"x-amz-metadata-directive": "REPLACE", "Content-Type": "image/png", "x-amz-meta-size": "big", "Cache-Control": "no-cache"}},
 		{step{"copy onto itself", "PUT", "/photos/b", "", 400, "InvalidRequest"}, map[string]string{copySource: "photos/b"}},
 		{step{"copy onto itself with new metadata", "PUT", "/photos/b", "", 200, ""}, map[string]string{copySource: "photos/b",
 			"x-amz-metadata-directive": "REPLACE", "x-amz-meta-color": "red"}},
@@ -46,33 +48,34 @@ func TestCopyObject(t *testing.T) {
 		st.run(t, h, st.header)
 	}
 	checkRefs(t, dir)
-	if got := files(t, filepath.Join(dir, "blobs")); len(got) != 1 {
-		t.Fatalf("got blobs %v, want one for three rows: a copy moves no bytes", got)
-	}
+	wantFiles(t, filepath.Join(dir, "blobs"), 1, "four rows use one blob, because a copy moves no bytes")
 
-	for _, tt := range []struct{ path, typ, color, size string }{
-		{"/photos/b", defaultType, "red", ""}, // REPLACE with no Content-Type gets the default
-		{"/photos2/c", "image/png", "", "big"},
+	for _, tt := range []struct{ path, typ, color, size, cache string }{
+		{"/photos/b", defaultType, "red", "", ""}, // REPLACE with no Content-Type gets the default
+		{"/photos/kept", "text/plain", "blue", "", "max-age=60"},
+		{"/photos2/c", "image/png", "", "big", "no-cache"},
 	} {
 		rec := do(h, http.MethodGet, tt.path)
 		got := []string{rec.Body.String(), rec.Header().Get("ETag"), rec.Header().Get("Content-Type"),
-			rec.Header().Get("x-amz-meta-color"), rec.Header().Get("x-amz-meta-size")}
-		want := []string{"hello", `"` + etagOf("hello") + `"`, tt.typ, tt.color, tt.size}
+			rec.Header().Get("x-amz-meta-color"), rec.Header().Get("x-amz-meta-size"), rec.Header().Get("Cache-Control")}
+		want := []string{"hello", `"` + etagOf("hello") + `"`, tt.typ, tt.color, tt.size, tt.cache}
 		if fmt.Sprint(got) != fmt.Sprint(want) {
 			t.Errorf("GET %s: got %q, want %q", tt.path, got, want)
 		}
 	}
 
+	step{"overwrite b", "PUT", "/photos/b", "other", 200, ""}.run(t, h, nil)
+	step{"a copy over b frees its old blob", "PUT", "/photos/b", "", 200, ""}.run(t, h, map[string]string{copySource: "photos2/c"})
+	checkRefs(t, dir)
 	runSteps(t, h, []step{
 		{"delete the source", "DELETE", "/photos/a%20b", "", 204, ""},
 		{"the copy keeps the blob", "GET", "/photos/b", "", 200, ""},
 		{"delete a copy", "DELETE", "/photos/b", "", 204, ""},
+		{"delete another copy", "DELETE", "/photos/kept", "", 204, ""},
 		{"delete the last copy", "DELETE", "/photos2/c", "", 204, ""},
 	})
 	checkRefs(t, dir)
-	if got := files(t, filepath.Join(dir, "blobs")); len(got) != 0 {
-		t.Fatalf("got blobs %v, want none after the last row is gone", got)
-	}
+	wantFiles(t, filepath.Join(dir, "blobs"), 0, "the last row is gone")
 }
 
 func TestConditionalWrites(t *testing.T) {

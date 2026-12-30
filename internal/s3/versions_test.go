@@ -67,12 +67,7 @@ type versionsPage struct {
 
 func listVersionsPage(t *testing.T, h http.Handler, query string) versionsPage {
 	t.Helper()
-	rec := do(h, http.MethodGet, "/photos?versions&"+query)
-	var p versionsPage
-	if err := xml.Unmarshal(rec.Body.Bytes(), &p); rec.Code != http.StatusOK || err != nil {
-		t.Fatalf("list versions %q: got %d (%v) %s", query, rec.Code, err, rec.Body)
-	}
-	return p
+	return getXML[versionsPage](t, h, "/photos?versions&"+query)
 }
 
 // lines is the page as "key id", with " marker" and " latest" where they apply, then "PRE prefix".
@@ -187,10 +182,9 @@ func TestVersioningConfig(t *testing.T) {
 		if status != "" {
 			setVersioning(t, h, status)
 		}
-		rec := do(h, http.MethodGet, "/photos?versioning")
-		var cfg versioningConfiguration
-		if err := xml.Unmarshal(rec.Body.Bytes(), &cfg); err != nil || cfg.Status != status || cfg.XMLName.Space != "urn:myaws:s3" {
-			t.Fatalf("after %q: got %+v (%v) %s", status, cfg, err, rec.Body)
+		cfg := getXML[versioningConfiguration](t, h, "/photos?versioning")
+		if cfg.Status != status || cfg.XMLName.Space != "urn:myaws:s3" {
+			t.Fatalf("after %q: got %+v", status, cfg)
 		}
 	}
 }
@@ -206,7 +200,6 @@ func TestVersions(t *testing.T) {
 		t.Fatalf("version IDs %q and %q", v1, v2)
 	}
 	checkRefs(t, dir)
-	checkLatest(t, dir)
 	wantGet(t, h, "/photos/a", 200, "two", v2, false)
 	wantGet(t, h, "/photos/a?versionId="+v1, 200, "one", v1, false)
 	wantGet(t, h, "/photos/a?versionId=null", 200, "old", nullVersion, false)
@@ -220,7 +213,6 @@ func TestVersions(t *testing.T) {
 		t.Fatalf("DELETE: got %d, marker %q, version %q", rec.Code, rec.Header().Get(markerHeader), m)
 	}
 	checkRefs(t, dir)
-	checkLatest(t, dir)
 	wantGet(t, h, "/photos/a", 404, "", m, true)
 	wantGet(t, h, "/photos/a?versionId="+m, 405, "", m, true)
 	wantGet(t, h, "/photos/a?versionId="+v2, 200, "two", v2, false)
@@ -249,7 +241,6 @@ func TestVersions(t *testing.T) {
 	do(h, http.MethodDelete, "/photos/a?versionId="+v2)
 	wantGet(t, h, "/photos/a", 200, "one", v1, false) // the next old version becomes the latest
 	checkRefs(t, dir)
-	checkLatest(t, dir)
 	if got := listVersionsPage(t, h, "").lines(); !slices.Equal(got, []string{"a " + v1 + " latest", "a null"}) {
 		t.Fatalf("versions after the deletes: got %v", got)
 	}
@@ -258,9 +249,7 @@ func TestVersions(t *testing.T) {
 	do(h, http.MethodDelete, "/photos/a?versionId=null")
 	wantGet(t, h, "/photos/a", 404, "", "", false)
 	checkRefs(t, dir)
-	if got := files(t, filepath.Join(dir, "blobs")); len(got) != 0 {
-		t.Fatalf("blobs after all versions went: %v", got)
-	}
+	wantFiles(t, filepath.Join(dir, "blobs"), 0, "all versions are gone")
 	if rec := do(h, http.MethodDelete, "/photos"); rec.Code != 204 {
 		t.Fatalf("DELETE of the empty bucket: got %d %s", rec.Code, rec.Body)
 	}
@@ -276,10 +265,7 @@ func TestSuspended(t *testing.T) {
 	}
 	putVersion(t, h, "/photos/a", "three") // replaces the null version "two"
 	checkRefs(t, dir)
-	checkLatest(t, dir)
-	if got := files(t, filepath.Join(dir, "blobs")); len(got) != 2 {
-		t.Fatalf("blobs: got %v, want the ones of v1 and of the null version", got)
-	}
+	wantFiles(t, filepath.Join(dir, "blobs"), 2, "one for v1 and one for the null version")
 	wantGet(t, h, "/photos/a", 200, "three", nullVersion, false)
 	wantGet(t, h, "/photos/a?versionId="+v1, 200, "one", v1, false)
 	// "three" took the third sequence, but it is the null version: that sequence is no version ID.
@@ -290,7 +276,6 @@ func TestSuspended(t *testing.T) {
 		t.Fatalf("DELETE in a suspended bucket: headers %v", rec.Header())
 	}
 	checkRefs(t, dir)
-	checkLatest(t, dir)
 	wantGet(t, h, "/photos/a", 404, "", nullVersion, true)
 	wantGet(t, h, "/photos/a?versionId=null", 405, "", nullVersion, true) // the marker replaced the null object
 	if got := listVersionsPage(t, h, "").lines(); !slices.Equal(got, []string{"a null marker latest", "a " + v1}) {
@@ -299,7 +284,6 @@ func TestSuspended(t *testing.T) {
 
 	putVersion(t, h, "/photos/a", "four") // replaces the null marker
 	checkRefs(t, dir)
-	checkLatest(t, dir)
 	if got := listVersionsPage(t, h, "").lines(); !slices.Equal(got, []string{"a null latest", "a " + v1}) {
 		t.Fatalf("versions after a PUT: got %v", got)
 	}
@@ -310,7 +294,6 @@ func TestSuspended(t *testing.T) {
 	// "four" took the fifth sequence, but it is the null version: that sequence is no version ID.
 	wantGet(t, h, "/photos/a?versionId="+formatVersion(5), 404, "", "", false)
 	checkRefs(t, dir)
-	checkLatest(t, dir)
 }
 
 func TestVersionErrors(t *testing.T) {
@@ -329,6 +312,9 @@ func TestVersionErrors(t *testing.T) {
 		{"delete in a missing bucket", "DELETE", "/nope/a", "", 404, "NoSuchBucket"},
 		{"PUT with a version ID", "PUT", "/photos/a?versionId=null", "x", 405, "MethodNotAllowed"},
 		{"a key with a 0 byte", "PUT", "/photos/a%00b", "x", 400, "InvalidArgument"},
+		{"DELETE of a key with a 0 byte", "DELETE", "/photos/a%00b", "", 400, "InvalidArgument"},
+		{"GET of a key with a 0 byte", "GET", "/photos/a%00b", "", 400, "InvalidArgument"},
+		{"HEAD of a key with a 0 byte", "HEAD", "/photos/a%00b", "", 400, ""},
 		{"version marker without a key marker", "GET", "/photos?versions&version-id-marker=null", "", 400, "InvalidArgument"},
 		{"bad version marker", "GET", "/photos?versions&key-marker=a&version-id-marker=x", "", 400, "InvalidArgument"},
 		{"bad max-keys", "GET", "/photos?versions&max-keys=-1", "", 400, "InvalidArgument"},
@@ -365,6 +351,36 @@ func TestListVersionsPages(t *testing.T) {
 	if got := listVersionsPage(t, h, "delimiter=/").CommonPrefixes; len(got) != 1 || got[0].Prefix != "b/" {
 		t.Fatalf("common prefixes: got %v", got)
 	}
+	for _, q := range []string{"max-keys=0", "prefix=a%00", "prefix=a%00&delimiter=/"} { // a row key has a 0 byte, but no key has one
+		if got := listVersionsPage(t, h, q); got.IsTruncated || len(got.lines()) != 0 {
+			t.Fatalf("%q: got %+v, want an empty page", q, got)
+		}
+	}
+}
+
+// TestDeleteListedVersions deletes each page before it reads the next one, as a client does that empties a bucket.
+func TestDeleteListedVersions(t *testing.T) {
+	for n := 1; n <= 4; n++ {
+		h, dir := newBucket(t)
+		for _, status := range []string{versioningEnabled, versioningSuspended, versioningEnabled} { // so a null version is in the middle
+			setVersioning(t, h, status)
+			for i := range 3 {
+				putVersion(t, h, "/photos/a", fmt.Sprint(status, i))
+			}
+		}
+		km, vm := "", ""
+		for more := true; more; {
+			p := listVersionsPage(t, h, fmt.Sprintf("max-keys=%d&key-marker=%s&version-id-marker=%s", n, km, vm))
+			for _, e := range p.Entries {
+				do(h, http.MethodDelete, "/photos/"+e.Key+"?versionId="+e.VersionId)
+			}
+			more, km, vm = p.IsTruncated, p.NextKeyMarker, p.NextVersionIdMarker
+		}
+		if left := listVersionsPage(t, h, "").lines(); len(left) != 0 {
+			t.Errorf("in pages of %d, these versions stay: %v", n, left)
+		}
+		checkRefs(t, dir)
+	}
 }
 
 func TestCopyVersion(t *testing.T) {
@@ -383,7 +399,6 @@ func TestCopyVersion(t *testing.T) {
 	}
 	wantGet(t, h, "/photos/a", 200, "one", rec.Header().Get(versionHeader), false)
 	checkRefs(t, dir)
-	checkLatest(t, dir)
 
 	m := do(h, http.MethodDelete, "/photos/a").Header().Get(versionHeader)
 	runCopy := []struct {
@@ -421,7 +436,6 @@ func TestCompleteAddsVersion(t *testing.T) {
 	wantGet(t, h, "/photos/a", 200, "parts", v2, false)
 	wantGet(t, h, "/photos/a?versionId="+v1, 200, "one", v1, false)
 	checkRefs(t, dir)
-	checkLatest(t, dir)
 }
 
 // TestOldMetaGetsVersionsTable opens a meta.db from before versioning: it has no versions table yet.
@@ -453,5 +467,4 @@ func TestOldMetaGetsVersionsTable(t *testing.T) {
 	wantGet(t, h, "/photos/a?versionId=null", 200, "old", nullVersion, false)
 	wantGet(t, h, "/photos/a", 200, "new", v, false)
 	checkRefs(t, dir)
-	checkLatest(t, dir)
 }

@@ -11,8 +11,10 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-// copySource names the source of CopyObject: "bucket/key", escaped as a path, and an optional "?versionId=".
-const copySource = "x-amz-copy-source"
+const (
+	copySource    = "x-amz-copy-source" // "bucket/key", escaped as a path, and an optional "?versionId="
+	metaDirective = "x-amz-metadata-directive"
+)
 
 type copyObjectResult struct {
 	XMLName      xml.Name `xml:"urn:myaws:s3 CopyObjectResult"`
@@ -24,9 +26,6 @@ type copyObjectResult struct {
 // The ETag is the one of the source: S3 gives a copy of a multipart object a new MD5, but that reads all bytes.
 func (s *service) copyObject(w http.ResponseWriter, r *http.Request, bucket, key string) error {
 	ctx := r.Context()
-	if err := checkKey(key); err != nil {
-		return err
-	}
 	src, query, _ := strings.Cut(r.Header.Get(copySource), "?")
 	var srcVersion string
 	if query != "" {
@@ -42,16 +41,13 @@ func (s *service) copyObject(w http.ResponseWriter, r *http.Request, bucket, key
 	if err != nil || srcBucket == "" || srcKey == "" {
 		return errInvalidArgument
 	}
-	var replace bool
-	switch r.Header.Get("x-amz-metadata-directive") {
-	case "", "COPY":
-	case "REPLACE":
-		replace = true
-	default:
+	directive := cmp.Or(r.Header.Get(metaDirective), "COPY")
+	replace := directive == "REPLACE"
+	if !replace && directive != "COPY" {
 		return errInvalidArgument
 	}
 	if !replace && srcVersion == "" && srcBucket == bucket && srcKey == key {
-		return errInvalidRequest // a copy of an old version onto its key is how S3 restores it
+		return errCopyOntoItself // a copy of an old version onto its key is how S3 restores it
 	}
 	meta, err := userMeta(r.Header)
 	if err != nil {
@@ -60,18 +56,16 @@ func (s *service) copyObject(w http.ResponseWriter, r *http.Request, bucket, key
 	var (
 		row                    objectRow
 		state, srcState, srcID string
-		freed                  bool
 	)
-	err = s.meta.update(ctx, func(tx *bolt.Tx) error {
+	err = s.commit(ctx, func(tx *bolt.Tx) (_ bool, err error) {
 		if err := checkWrite(tx, bucket, key, r.Header); err != nil {
-			return err
+			return false, err
 		}
-		var err error
 		if state, err = versioning(tx, bucket); err != nil {
-			return err
+			return false, err
 		}
 		if srcState, err = versioning(tx, srcBucket); err != nil {
-			return err
+			return false, err
 		}
 		if srcVersion == "" {
 			row, err = getRow(tx, srcBucket, srcKey)
@@ -79,21 +73,17 @@ func (s *service) copyObject(w http.ResponseWriter, r *http.Request, bucket, key
 			err = errCopyMarker
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		srcID = row.versionID()
 		if replace {
-			row.Type, row.Meta = cmp.Or(r.Header.Get("Content-Type"), defaultType), meta
+			row.Type, row.Meta, row.Headers = cmp.Or(r.Header.Get("Content-Type"), defaultType), meta, storedHeaders(r.Header)
 		}
 		row.Modified = time.Now().UTC()
-		freed, err = putLatest(tx, bucket, key, state, &row)
-		return err
+		return putLatest(tx, bucket, key, state, &row)
 	})
 	if err != nil {
 		return err
-	}
-	if freed {
-		s.collect(ctx)
 	}
 	setVersion(w.Header(), state, row)
 	if srcState != "" {

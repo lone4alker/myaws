@@ -4,7 +4,6 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/xml"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -18,12 +17,7 @@ import (
 
 func list(t *testing.T, h http.Handler, query string) listBucketResult {
 	t.Helper()
-	rec := do(h, http.MethodGet, "/photos?list-type=2&"+query)
-	var res listBucketResult
-	if err := xml.Unmarshal(rec.Body.Bytes(), &res); rec.Code != http.StatusOK || err != nil {
-		t.Fatalf("list %q: got %d (%v) %s", query, rec.Code, err, rec.Body)
-	}
-	return res
+	return getXML[listBucketResult](t, h, "/photos?list-type=2&"+query)
 }
 
 // listAll follows NextContinuationToken and returns every key and common prefix.
@@ -92,6 +86,7 @@ func TestListObjects(t *testing.T) {
 		{"start-after", "start-after=2024/trip/a.jpg", keys[3:], nil, false},
 		{"start-after before the prefix", "prefix=backup/&start-after=2024/", keys[4:5], nil, false},
 		{"max-keys", "max-keys=2", keys[:2], nil, true},
+		{"max-keys=0 is not truncated", "max-keys=0", nil, nil, false},
 		{"no match", "prefix=zzz", nil, nil, false},
 	}
 	for _, tt := range tests {
@@ -125,8 +120,6 @@ func TestListErrors(t *testing.T) {
 		{"max-keys not a number", "GET", "/photos?list-type=2&max-keys=ten", "", 400, "InvalidArgument"},
 		{"bad token", "GET", "/photos?list-type=2&continuation-token=%25%25", "", 400, "InvalidArgument"},
 		{"missing bucket", "GET", "/nope?list-type=2", "", 404, "NoSuchBucket"},
-		{"ListObjects V1", "GET", "/photos", "", 501, "NotImplemented"},
-		{"other query", "GET", "/photos?tagging", "", 501, "NotImplemented"},
 	})
 }
 

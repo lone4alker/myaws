@@ -3,7 +3,6 @@ package s3
 import (
 	"encoding/xml"
 	"errors"
-	"log/slog"
 	"net/http"
 )
 
@@ -41,11 +40,12 @@ var (
 	errInvalidPartOrder        = &apiError{"InvalidPartOrder", http.StatusBadRequest, "The list of parts was not in ascending order. The parts list must be specified in order by part number."}
 	errEntityTooSmall          = &apiError{"EntityTooSmall", http.StatusBadRequest, "Your proposed upload is smaller than the minimum allowed object size."}
 	errPreconditionFailed      = &apiError{"PreconditionFailed", http.StatusPreconditionFailed, "At least one of the pre-conditions you specified did not hold."}
-	errInvalidRequest          = &apiError{"InvalidRequest", http.StatusBadRequest, "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata."}
+	errCopyOntoItself          = &apiError{"InvalidRequest", http.StatusBadRequest, "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata."}
+	errInvalidRange            = &apiError{"InvalidRange", http.StatusRequestedRangeNotSatisfiable, "The requested range is not satisfiable"}
 	errCopyMarker              = &apiError{"InvalidRequest", http.StatusBadRequest, "The source of a copy request may not specifically refer to a delete marker by version id."}
 	errInvalidVersion          = &apiError{"InvalidArgument", http.StatusBadRequest, "Invalid version id specified"}
 	errNoSuchVersion           = &apiError{"NoSuchVersion", http.StatusNotFound, "The specified version does not exist."}
-	errInvalidKey              = &apiError{"InvalidArgument", http.StatusBadRequest, "A key cannot contain the character U+0000."}
+	errInvalidKey              = &apiError{"InvalidArgument", http.StatusBadRequest, "A key cannot contain a character that XML does not allow."}
 )
 
 type errorBody struct {
@@ -55,17 +55,13 @@ type errorBody struct {
 	RequestID string `xml:"RequestId"`
 }
 
-// toAPIError returns err as an S3 error; it logs and hides any other error.
-func toAPIError(err error, log *slog.Logger) *apiError {
-	if e, ok := errors.AsType[*apiError](err); ok {
-		return e
+// writeError sends err as S3 XML, or only its status for a HEAD; it logs and hides an error that is not an S3 error.
+func (s *service) writeError(w http.ResponseWriter, r *http.Request, requestID string, err error) {
+	e, ok := errors.AsType[*apiError](err)
+	if !ok {
+		s.log.Error("internal error", "err", err)
+		e = errInternal
 	}
-	log.Error("internal error", "err", err)
-	return errInternal
-}
-
-// writeError sends e as S3 XML; HEAD gets the status only.
-func writeError(w http.ResponseWriter, r *http.Request, requestID string, e *apiError) {
 	if r.Method == http.MethodHead {
 		w.WriteHeader(e.status)
 		return

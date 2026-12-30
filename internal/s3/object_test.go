@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/xml"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -87,6 +88,9 @@ func TestObjectErrors(t *testing.T) {
 		{"missing bucket", "PUT", "/nope/k", "hello", nil, 404, "NoSuchBucket"},
 		{"key too long", "PUT", "/photos/" + strings.Repeat("a", 1025), "hello", nil, 400, "KeyTooLongError"},
 		{"key not UTF-8", "PUT", "/photos/%FF", "hello", nil, 400, "InvalidURI"},
+		{"key that XML cannot carry", "PUT", "/photos/a%01b", "hello", nil, 400, "InvalidArgument"},
+		{"no bucket before the key", "GET", "//photos/k", "", nil, 400, "InvalidBucketName"},
+		{"broken query", "GET", "/photos?list-type=2&prefix=zzz;x", "", nil, 400, "InvalidURI"},
 		{"no Content-Length", "PUT", "/photos/k", "hello", func(r *http.Request) { r.ContentLength = -1 }, 411, "MissingContentLength"},
 		{"too large", "PUT", "/photos/k", "hello", func(r *http.Request) { r.ContentLength = maxObjectSize + 1 }, 400, "EntityTooLarge"},
 		{"short body", "PUT", "/photos/k", "hello", func(r *http.Request) { r.ContentLength = 10 }, 400, "IncompleteBody"},
@@ -110,12 +114,8 @@ func TestObjectErrors(t *testing.T) {
 			}
 		})
 	}
-	if left := files(t, filepath.Join(dir, "tmp")); len(left) != 0 {
-		t.Fatalf("temp files left: %v", left)
-	}
-	if left := files(t, filepath.Join(dir, "blobs")); len(left) != 0 {
-		t.Fatalf("blobs left by rejected PUTs: %v", left)
-	}
+	wantFiles(t, filepath.Join(dir, "tmp"), 0, "a rejected PUT leaves no temp file")
+	wantFiles(t, filepath.Join(dir, "blobs"), 0, "a rejected PUT leaves no blob")
 }
 
 func TestPutGetObject(t *testing.T) {
@@ -123,8 +123,11 @@ func TestPutGetObject(t *testing.T) {
 	sum := md5.Sum([]byte("hello world"))
 	etag := `"` + hex.EncodeToString(sum[:]) + `"`
 	r := httptest.NewRequest(http.MethodPut, "/photos/2024/cat.txt", strings.NewReader("hello world"))
-	r.Header.Set("Content-Type", "text/plain")
-	r.Header.Set("x-amz-meta-color", "blue")
+	stored := map[string]string{"Content-Type": "text/plain", "X-Amz-Meta-Color": "blue", "Cache-Control": "max-age=60",
+		"Content-Disposition": "attachment", "Content-Encoding": "gzip", "Content-Language": "en", "Expires": "0"}
+	for k, v := range stored {
+		r.Header.Set(k, v)
+	}
 	r.Header.Set("Content-MD5", base64.StdEncoding.EncodeToString(sum[:]))
 	if rec := send(h, r); rec.Code != http.StatusOK || rec.Header().Get("ETag") != etag {
 		t.Fatalf("PUT: got %d ETag %q %s, want 200 %s", rec.Code, rec.Header().Get("ETag"), rec.Body, etag)
@@ -139,6 +142,7 @@ func TestPutGetObject(t *testing.T) {
 		{"head", "HEAD", "", 200, "", "11"},
 		{"range", "GET", "bytes=0-4", 206, "hello", "5"},
 		{"two ranges get the whole object", "GET", "bytes=0-1,3-4", 200, "hello world", "11"},
+		{"an unknown range unit gets the whole object", "GET", "items=0-1", 200, "hello world", "11"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -150,8 +154,8 @@ func TestPutGetObject(t *testing.T) {
 			if rec.Code != tt.wantStatus || rec.Body.String() != tt.wantBody {
 				t.Fatalf("got %d %q, want %d %q", rec.Code, rec.Body, tt.wantStatus, tt.wantBody)
 			}
-			want := map[string]string{"ETag": etag, "Content-Type": "text/plain", "X-Amz-Meta-Color": "blue",
-				"Accept-Ranges": "bytes", "Content-Length": tt.wantLength}
+			want := maps.Clone(stored)
+			maps.Copy(want, map[string]string{"ETag": etag, "Accept-Ranges": "bytes", "Content-Length": tt.wantLength})
 			for k, v := range want {
 				if got := rec.Header().Get(k); got != v {
 					t.Errorf("%s: got %q, want %q", k, got, v)
@@ -161,6 +165,29 @@ func TestPutGetObject(t *testing.T) {
 				t.Error("no Last-Modified")
 			}
 		})
+	}
+}
+
+func TestGetConditions(t *testing.T) {
+	h, _ := newBucket(t)
+	r := httptest.NewRequest(http.MethodPut, "/photos/k", strings.NewReader("hello"))
+	r.Header.Set("Content-Encoding", "gzip")
+	send(h, r)
+	put(h, "/photos/empty", "")
+	past, other := map[string]string{"Range": "bytes=50-60"}, map[string]string{"If-Match": `"other"`}
+	for _, st := range []headerStep{
+		{step{"range past the end", "GET", "/photos/k", "", 416, "InvalidRange"}, past},
+		{step{"range past the end, HEAD", "HEAD", "/photos/k", "", 416, ""}, past},
+		{step{"range of an empty object", "GET", "/photos/empty", "", 416, "InvalidRange"}, map[string]string{"Range": "bytes=0-4"}},
+		{step{"another If-Match", "GET", "/photos/k", "", 412, "PreconditionFailed"}, other},
+		{step{"the same If-None-Match", "GET", "/photos/k", "", 304, ""}, map[string]string{"If-None-Match": `"` + etagOf("hello") + `"`}},
+	} {
+		st.run(t, h, st.header)
+	}
+	r = httptest.NewRequest(http.MethodGet, "/photos/k", nil)
+	r.Header.Set("If-Match", other["If-Match"])
+	if got := send(h, r).Header(); got.Get("Content-Encoding") != "" || got.Get("ETag") != "" || got.Get("x-amz-request-id") == "" {
+		t.Errorf("a 412 has headers of the object, or no request ID: %v", got)
 	}
 }
 
@@ -191,6 +218,32 @@ func TestDeleteObject(t *testing.T) {
 	})
 }
 
+func TestConditionalDelete(t *testing.T) {
+	h, dir := newBucket(t)
+	tag := func(body string) map[string]string { return map[string]string{"If-Match": `"` + etagOf(body) + `"`} }
+	exists := map[string]string{"If-Match": "*"}
+	put(h, "/photos/k", "one")
+	for _, st := range []headerStep{
+		{step{"another ETag", "DELETE", "/photos/k", "", 412, "PreconditionFailed"}, tag("two")},
+		{step{"the object stays", "GET", "/photos/k", "", 200, ""}, nil},
+		{step{"the ETag", "DELETE", "/photos/k", "", 204, ""}, tag("one")},
+		{step{"a missing key", "DELETE", "/photos/k", "", 404, "NoSuchKey"}, exists},
+	} {
+		st.run(t, h, st.header)
+	}
+	setVersioning(t, h, versioningEnabled)
+	id := putVersion(t, h, "/photos/k", "one")
+	putVersion(t, h, "/photos/k", "two")
+	for _, st := range []headerStep{
+		{step{"S3 compares with the latest version, also for an old one", "DELETE", "/photos/k?versionId=" + id, "", 412, "PreconditionFailed"}, tag("one")},
+		{step{"any object", "DELETE", "/photos/k", "", 204, ""}, exists},
+		{step{"the latest is a delete marker", "DELETE", "/photos/k", "", 412, "PreconditionFailed"}, exists},
+	} {
+		st.run(t, h, st.header)
+	}
+	checkRefs(t, dir)
+}
+
 func TestKeysRoundTrip(t *testing.T) {
 	h, _ := newBucket(t)
 	tests := []struct{ name, put, get string }{
@@ -200,6 +253,7 @@ func TestKeysRoundTrip(t *testing.T) {
 		{"plus is not a space", "/photos/a+b", "/photos/a+b"},
 		{"dot dot", "/photos/x/../y", "/photos/x/../y"},
 		{"unicode", "/photos/caf%C3%A9", "/photos/caf%C3%A9"},
+		{"tab", "/photos/a%09b", "/photos/a%09b"},
 	}
 	for _, tt := range tests {
 		if rec := put(h, tt.put, tt.name); rec.Code != http.StatusOK {
@@ -212,20 +266,5 @@ func TestKeysRoundTrip(t *testing.T) {
 				t.Fatalf("GET %s: got %d %q, want %q", tt.get, rec.Code, rec.Body, tt.name)
 			}
 		})
-	}
-}
-
-func TestSameBytesOneBlob(t *testing.T) {
-	h, dir := newBucket(t)
-	for _, k := range []string{"/photos/a", "/photos/b"} {
-		if rec := put(h, k, "same bytes"); rec.Code != http.StatusOK {
-			t.Fatalf("PUT %s: got %d %s", k, rec.Code, rec.Body)
-		}
-	}
-	if got := files(t, filepath.Join(dir, "blobs")); len(got) != 1 {
-		t.Fatalf("got blobs %v, want one", got)
-	}
-	if rec := do(h, http.MethodGet, "/photos/b"); rec.Body.String() != "same bytes" {
-		t.Fatalf("GET /photos/b: got %q", rec.Body)
 	}
 }

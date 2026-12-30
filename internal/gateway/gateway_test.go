@@ -48,11 +48,27 @@ func TestServeHTTP(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			req := httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body))
+			req.Host = "localhost"
 			rec := httptest.NewRecorder()
 			New("s3", tt.start, slog.New(slog.DiscardHandler)).ServeHTTP(rec, req)
 			if rec.Code != tt.wantStatus || !strings.Contains(rec.Body.String(), tt.wantBody) {
 				t.Fatalf("got %d %q, want %d with %q", rec.Code, rec.Body.String(), tt.wantStatus, tt.wantBody)
 			}
 		})
+	}
+}
+
+func TestHost(t *testing.T) {
+	for host, want := range map[string]int{
+		"localhost:9001": 200, "LocalHost": 200, "127.0.0.1:9001": 200, "[::1]:9001": 200,
+		"evil.example:9001": 403, "127.0.0.1.evil.example": 403, "192.168.1.5:9001": 403, "": 403,
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/b/k", nil)
+		req.Host = host
+		rec := httptest.NewRecorder()
+		New("s3", echoStart, slog.New(slog.DiscardHandler)).ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Errorf("Host %q: got %d, want %d", host, rec.Code, want)
+		}
 	}
 }

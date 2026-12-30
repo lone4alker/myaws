@@ -31,8 +31,13 @@ func (b blobStore) path(hash string) string {
 	return filepath.Join(b.dir, "blobs", hash[:2], hash)
 }
 
-// write copies r to a synced temp file; on error it leaves no file.
+// write copies r to a temp blob.
 func (b blobStore) write(ctx context.Context, r io.Reader) (tempBlob, error) {
+	return b.fill(func(w io.Writer) (int64, error) { return io.Copy(w, ctxReader{ctx, r}) })
+}
+
+// fill makes a synced temp file with the bytes that copyTo writes; on error it leaves no file.
+func (b blobStore) fill(copyTo func(io.Writer) (int64, error)) (tempBlob, error) {
 	dir := filepath.Join(b.dir, "tmp")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return tempBlob{}, fmt.Errorf("making %s: %w", dir, err)
@@ -42,14 +47,11 @@ func (b blobStore) write(ctx context.Context, r io.Reader) (tempBlob, error) {
 		return tempBlob{}, fmt.Errorf("making a temp file: %w", err)
 	}
 	sha, md := sha256.New(), md5.New()
-	n, err := io.Copy(io.MultiWriter(f, sha, md), ctxReader{ctx, r})
+	n, err := copyTo(io.MultiWriter(f, sha, md))
 	if err == nil {
 		err = f.Sync() // bytes reach the disk before the rename names them
 	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
+	if err = errors.Join(err, f.Close()); err != nil {
 		os.Remove(f.Name())
 		return tempBlob{}, fmt.Errorf("writing a temp blob: %w", err)
 	}

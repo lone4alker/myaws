@@ -35,6 +35,14 @@ func files(t *testing.T, dir string) []string {
 	return out
 }
 
+// wantFiles checks how many files are in dir and its subfolders.
+func wantFiles(t *testing.T, dir string, n int, why string) {
+	t.Helper()
+	if got := files(t, dir); len(got) != n {
+		t.Fatalf("got files %v, want %d: %s", got, n, why)
+	}
+}
+
 func putBlob(t *testing.T, b blobStore, data string) tempBlob {
 	t.Helper()
 	tb, err := b.write(t.Context(), strings.NewReader(data))
@@ -90,9 +98,7 @@ func TestBlobSameBytesStoredOnce(t *testing.T) {
 	b := blobStore{dir: t.TempDir()}
 	putBlob(t, b, "hello")
 	putBlob(t, b, "hello")
-	if got := files(t, b.dir); len(got) != 1 {
-		t.Fatalf("got files %v, want one blob", got)
-	}
+	wantFiles(t, b.dir, 1, "the same bytes are one blob")
 }
 
 func TestBlobPlaceReplacesDamagedBlob(t *testing.T) {
@@ -137,18 +143,14 @@ func TestBlobFailureLeavesNoFiles(t *testing.T) {
 		if _, err := b.write(t.Context(), r); err == nil {
 			t.Fatal("write succeeded")
 		}
-		if got := files(t, b.dir); len(got) != 0 {
-			t.Fatalf("files left: %v", got)
-		}
+		wantFiles(t, b.dir, 0, "the write failed")
 	})
 	t.Run("write canceled", func(t *testing.T) {
 		b := blobStore{dir: t.TempDir()}
 		if _, err := b.write(canceled, strings.NewReader("hello")); err == nil {
 			t.Fatal("write succeeded")
 		}
-		if got := files(t, b.dir); len(got) != 0 {
-			t.Fatalf("files left: %v", got)
-		}
+		wantFiles(t, b.dir, 0, "the write failed")
 	})
 	t.Run("place canceled", func(t *testing.T) {
 		b := blobStore{dir: t.TempDir()}
@@ -161,8 +163,6 @@ func TestBlobFailureLeavesNoFiles(t *testing.T) {
 		if err == nil {
 			t.Fatal("place succeeded")
 		}
-		if got := files(t, b.dir); len(got) != 0 {
-			t.Fatalf("files left: %v", got)
-		}
+		wantFiles(t, b.dir, 0, "the place failed")
 	})
 }

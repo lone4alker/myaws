@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,8 +27,8 @@ type Builds struct {
 
 type build struct {
 	folder string   // holds <name>d
-	dirs   []string // the source folders of the service in this module
-	stamp  string   // the Go files in dirs when the build started
+	dirs   []string // the module folder, and the source folders of the service in this module
+	stamp  string   // the source files in dirs when the build started
 }
 
 // NewBuilds puts the builds in dir.
@@ -102,12 +103,14 @@ func (b *Builds) current(ctx context.Context, name string) (string, error) {
 func (b *Builds) compile(ctx context.Context, name string) (build, error) {
 	pkg := "myaws/cmd/" + name + "d"
 	// -e lists the folders also when a file has an error; go build then reports it.
-	list := exec.CommandContext(ctx, "go", "list", "-e", "-deps", "-f", "{{with .Module}}{{if .Main}}{{$.Dir}}{{end}}{{end}}", pkg)
+	list := exec.CommandContext(ctx, "go", "list", "-e", "-deps", "-f", "{{with .Module}}{{if .Main}}{{println $.Dir}}{{.Dir}}{{end}}{{end}}", pkg)
 	out, err := list.Output()
 	if err != nil {
 		return build{}, fmt.Errorf("listing the source of service %s: %w", name, err)
 	}
-	next := build{dirs: strings.Fields(string(out))}
+	dirs := strings.FieldsFunc(string(out), func(r rune) bool { return r == '\n' }) // not strings.Fields: a path can have spaces
+	slices.Sort(dirs)
+	next := build{dirs: slices.Compact(dirs)}
 	if next.stamp, err = stamp(next.dirs); err != nil {
 		return build{}, fmt.Errorf("reading the source of service %s: %w", name, err)
 	}
@@ -122,8 +125,7 @@ func (b *Builds) compile(ctx context.Context, name string) (build, error) {
 	return next, nil
 }
 
-// stamp lists the name, size and time of each Go file in dirs, without tests: when it changes, the source changed.
-// A new, removed or older file also changes it.
+// stamp lists the name, size and time of each source file in dirs, so an edit, a new file or a removed file changes it.
 func stamp(dirs []string) (string, error) {
 	var sb strings.Builder
 	for _, d := range dirs {
@@ -133,7 +135,8 @@ func stamp(dirs []string) (string, error) {
 		}
 		for _, e := range entries {
 			name := e.Name()
-			if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			code := strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go")
+			if e.IsDir() || !code && name != "go.mod" && name != "go.sum" {
 				continue
 			}
 			fi, err := e.Info()

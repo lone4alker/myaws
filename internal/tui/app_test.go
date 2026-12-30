@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"bytes"
 	"errors"
 	"io"
 	"io/fs"
@@ -68,18 +67,21 @@ func newEnv(t *testing.T) *env {
 			t.Fatal(err)
 		}
 	}
-	put := func(bucket, key, body string, opts client.PutOptions) {
-		if _, err := c.PutObject(t.Context(), bucket, key, strings.NewReader(body), int64(len(body)), opts); err != nil {
-			t.Fatal(err)
-		}
-	}
-	put("archive", "bin.dat", "\x00\x01\x02", client.PutOptions{})
-	put("archive", "esc.txt", "\x1b[2Jboom\n", client.PutOptions{})
+	e := &env{dir: t.TempDir(), data: data, gw: gw, c: c}
+	e.put(t, "archive", "bin.dat", "\x00\x01\x02", client.PutOptions{})
+	e.put(t, "archive", "esc.txt", "\x1b[2Jboom\n", client.PutOptions{})
 	for _, k := range []string{"2024/cat.txt", "2024/trip/a.txt", "backup/x.txt", "rtl\u202e.txt"} {
-		put("photos", k, k, client.PutOptions{})
+		e.put(t, "photos", k, k, client.PutOptions{})
 	}
-	put("photos", "readme.txt", "readme.txt", client.PutOptions{Type: "text/plain", Meta: map[string]string{"team": "docs"}})
-	return &env{dir: t.TempDir(), data: data, gw: gw, c: c}
+	e.put(t, "photos", "readme.txt", "readme.txt", client.PutOptions{Type: "text/plain", Meta: map[string]string{"team": "docs"}})
+	return e
+}
+
+func (e *env) put(t *testing.T, bucket, key, body string, opts client.PutOptions) {
+	t.Helper()
+	if _, err := e.c.PutObject(t.Context(), bucket, key, strings.NewReader(body), int64(len(body)), opts); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // start returns the TUI app after its first list.
@@ -89,6 +91,16 @@ func (e *env) start(t *testing.T) tea.Model {
 	m := tea.Model(a)
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 	return settle(t, m, m.Init())
+}
+
+// writeFile writes data to name in the folder that the TUI starts in, and returns its path.
+func (e *env) writeFile(t *testing.T, name, data string) string {
+	t.Helper()
+	path := filepath.Join(e.dir, name)
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func newTestApp(t *testing.T) (tea.Model, *env) {
@@ -257,6 +269,19 @@ func TestOpenObject(t *testing.T) {
 	wantView(t, m, "Keys", "new bucket", "upload a file")
 }
 
+// TestLateViewerReply moves on before the object arrives: d and c in the viewer act on the selected row.
+func TestLateViewerReply(t *testing.T) {
+	for _, away := range []string{"down", "backspace"} {
+		m, _ := newTestApp(t)
+		m = press(t, m, "enter", "down", "enter", "down", "down") // photos/readme.txt
+		m, open := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		m = settle(t, press(t, m, away), open)
+		if m.(app).viewing {
+			t.Errorf("after %s, the viewer shows %s, but %s is selected", away, m.(app).viewer.name, selected(m))
+		}
+	}
+}
+
 func TestViewUntrusted(t *testing.T) {
 	m, _ := newTestApp(t)
 	m = press(t, m, "enter", "enter", "enter") // archive/bin.dat
@@ -271,9 +296,10 @@ func TestViewUntrusted(t *testing.T) {
 func TestStaleListIsIgnored(t *testing.T) {
 	m, _ := newTestApp(t)
 	m = press(t, m, "enter", "down", "enter")
-	m, _ = m.Update(listedMsg{bucket: "photos", prefix: "2024/", page: client.ListPage{Prefixes: []string{"2024/old/"}}})
+	m, _ = m.Update(listedMsg{bucket: "photos", prefix: "2024/", entries: []entry{{name: "old/", key: "2024/old/", dir: true}}})
+	m, _ = m.Update(listedMsg{bucket: "photos", versions: true, entries: []entry{{name: "old.txt", key: "old.txt"}}})
 	if got := names(m); got != "2024/ backup/ readme.txt rtl\u202e.txt" {
-		t.Fatalf("a reply for another folder changed the rows: %q", got)
+		t.Fatalf("a reply for another folder or view changed the rows: %q", got)
 	}
 }
 
@@ -285,7 +311,7 @@ func TestDownloadAndDelete(t *testing.T) {
 	}
 	wantView(t, m, "✓ downloaded readme.txt")
 	m = press(t, m, "d")
-	wantView(t, m, "✗ open") // the file exists, and it is not overwritten
+	wantView(t, m, "readme.txt exists")
 
 	m = press(t, m, "x")
 	wantView(t, m, "Delete object readme.txt?", "y delete", "n keep")
@@ -307,12 +333,86 @@ func TestDownloadAndDelete(t *testing.T) {
 	}
 }
 
-func TestUploadDialog(t *testing.T) {
-	m, e := newTestApp(t)
-	file := filepath.Join(e.dir, "new.txt")
-	if err := os.WriteFile(file, []byte("new bytes"), 0o644); err != nil {
+// stalled sends the start of readme.txt, then waits for done and fails.
+type stalled struct {
+	next       http.RoundTripper
+	sent, done chan struct{}
+}
+
+func (s *stalled) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := s.next.RoundTrip(r)
+	if err == nil && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "readme.txt") {
+		resp.Body = io.NopCloser(io.MultiReader(strings.NewReader("read"), s))
+	}
+	return resp, err
+}
+
+func (s *stalled) Read([]byte) (int, error) {
+	close(s.sent)
+	<-s.done
+	return 0, io.ErrUnexpectedEOF
+}
+
+func TestPartOfDownloadHasNoFullName(t *testing.T) {
+	e := newEnv(t)
+	s := &stalled{next: e.gw.next, sent: make(chan struct{}), done: make(chan struct{})}
+	e.gw.next = s
+	_, get := press(t, e.start(t), "enter", "down", "enter", "down", "down").Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("d")})
+	over := make(chan struct{})
+	go func() { run(get); close(over) }()
+	<-s.sent // q ends the process here
+	if got, err := os.ReadFile(filepath.Join(e.dir, "readme.txt")); err == nil {
+		t.Errorf("a part of the object looks like all of it: %q", got)
+	}
+	close(s.done)
+	<-over
+	if left, _ := os.ReadDir(e.dir); len(left) != 0 {
+		t.Errorf("files after the failed download: %v", left)
+	}
+}
+
+// TestReplyEndsTheQuestion gets a reply while the footer asks about an object: y must not delete what the reply shows.
+func TestReplyEndsTheQuestion(t *testing.T) {
+	e := newEnv(t)
+	e.put(t, "photos", "logs", "x", client.PutOptions{})
+	if err := e.c.CreateBucket(t.Context(), "logs"); err != nil {
 		t.Fatal(err)
 	}
+	m := press(t, e.start(t), "enter", "down", "down", "enter", "n", "new-bucket")
+	m, submit := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m, create := m.Update(submit())
+	m = press(t, m, "esc", "down", "down", "x")
+	wantView(t, m, "Delete object logs?")
+	m = press(t, settle(t, m, create), "y")
+	if err := e.c.HeadBucket(t.Context(), "logs"); err != nil {
+		t.Errorf("y deleted the bucket logs, but the question was about the object: %v", err)
+	}
+	wantView(t, press(t, m, "x"), "Delete bucket new-bucket?")
+}
+
+func TestFolderObjectHasAName(t *testing.T) {
+	e := newEnv(t)
+	e.put(t, "photos", "2024/", "", client.PutOptions{})
+	if got := names(press(t, e.start(t), "enter", "down", "enter", "enter")); got != "trip/ 2024/ cat.txt" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestFieldKeys(t *testing.T) {
+	d := newUploadDialog("photos/", t.TempDir(), newKeys(), 76)
+	for _, st := range []struct {
+		key  tea.KeyType
+		want string
+	}{{tea.KeyShiftTab, "Meta"}, {tea.KeyUp, "Type"}, {tea.KeyDown, "Meta"}, {tea.KeyTab, "File"}} {
+		if d, _ = d.Update(tea.KeyMsg{Type: st.key}); d.labels[d.focus] != st.want {
+			t.Fatalf("%v goes to %s, want %s", st.key, d.labels[d.focus], st.want)
+		}
+	}
+}
+
+func TestUploadDialog(t *testing.T) {
+	m, e := newTestApp(t)
+	file := e.writeFile(t, "new.txt", "new bytes")
 	m = press(t, m, "enter", "down", "enter", "enter", "u") // into photos/2024/, then the dialog
 	wantView(t, m, "Upload a file", "File", "To", "photos/2024/")
 	m = press(t, m, "enter")
@@ -352,10 +452,7 @@ func TestUploadDialog(t *testing.T) {
 
 func TestDialogWaitsForItsReply(t *testing.T) {
 	m, e := newTestApp(t)
-	file := filepath.Join(e.dir, "new.txt")
-	if err := os.WriteFile(file, []byte("new bytes"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	file := e.writeFile(t, "new.txt", "new bytes")
 	m = press(t, m, "enter", "down", "enter", "down", "down") // photos/readme.txt
 	m, download := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("d")})
 	m = press(t, m, "u", file)
@@ -404,9 +501,7 @@ func TestCopyAndReplace(t *testing.T) {
 	}
 	m = press(t, m, "ctrl+u", "photos/backup/x.txt", "enter")
 	wantView(t, m, "photos/backup/x.txt exists. Press enter again to replace it.")
-	if _, err := e.c.PutObject(t.Context(), "photos", "backup/x.txt", strings.NewReader("changed"), 7, client.PutOptions{}); err != nil {
-		t.Fatal(err)
-	}
+	e.put(t, "photos", "backup/x.txt", "changed", client.PutOptions{})
 	m = press(t, m, "enter") // If-Match fails: the object is not the one that the user agreed to replace
 	if o, _ := e.c.HeadObject(t.Context(), "photos", "backup/x.txt", ""); o.Size != 7 || !m.(app).asking {
 		t.Fatalf("a changed object was replaced: size %d, dialog %v", o.Size, m.(app).asking)
@@ -425,10 +520,7 @@ func TestCopyAndReplace(t *testing.T) {
 		t.Fatalf("a To that ends in / does not get the name of the source: %v", err)
 	}
 
-	file := filepath.Join(e.dir, "readme.txt")
-	if err := os.WriteFile(file, []byte("new"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	file := e.writeFile(t, "readme.txt", "new")
 	m = press(t, m, "u", file, "enter")
 	wantView(t, m, "photos/readme.txt exists")
 	if o, _ := e.c.HeadObject(t.Context(), "photos", "readme.txt", ""); o.Size != 10 {
@@ -465,10 +557,7 @@ func TestCopyNewMetadata(t *testing.T) {
 
 func TestBigUploadAsksFirst(t *testing.T) {
 	m, e := newTestApp(t)
-	file := filepath.Join(e.dir, "big.bin")
-	if err := os.WriteFile(file, bytes.Repeat([]byte("x"), client.PartSize+1), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	file := e.writeFile(t, "big.bin", strings.Repeat("x", client.PartSize+1))
 	m = press(t, m, "enter", "down", "enter", "u", file, "enter")
 	m = press(t, m, "u", file, "enter")
 	wantView(t, m, "photos/big.bin exists")
@@ -482,10 +571,7 @@ func TestBigUploadAsksFirst(t *testing.T) {
 
 func TestUploadTypeAndMeta(t *testing.T) {
 	m, e := newTestApp(t)
-	file := filepath.Join(e.dir, "notes.md")
-	if err := os.WriteFile(file, []byte("# hi"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	file := e.writeFile(t, "notes.md", "# hi")
 	m = press(t, m, "enter", "down", "enter", "u", file, "tab", "tab", "text/x-notes", "tab", "team", "enter")
 	wantView(t, m, "Upload a file", "type the metadata as name=value")
 	if m = press(t, m, "=docs", "enter"); m.(app).asking {
@@ -499,10 +585,7 @@ func TestUploadTypeAndMeta(t *testing.T) {
 
 func TestUploadProgress(t *testing.T) {
 	m, e := newTestApp(t)
-	file := filepath.Join(e.dir, "big.bin")
-	if err := os.WriteFile(file, bytes.Repeat([]byte("x"), 3<<20), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	file := e.writeFile(t, "big.bin", strings.Repeat("x", 3<<20))
 	m = press(t, m, "enter", "down", "enter", "u", file)
 	m, submit := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m, put := m.Update(submit())
@@ -516,6 +599,8 @@ func TestUploadProgress(t *testing.T) {
 	if next == nil {
 		t.Fatal("the TUI does not wait for the next report")
 	}
+	asked, _ := press(t, m, "esc", "down", "down", "x").Update(progressMsg{progress{"photos/big.bin", 2 << 20, 3 << 20}, last.(progressMsg).ch})
+	wantView(t, asked, "Delete object readme.txt?") // a report does not hide the question
 	m = settle(t, m, func() tea.Msg { return reply })
 	m, next = m.Update(last)
 	if next != nil {
@@ -526,10 +611,7 @@ func TestUploadProgress(t *testing.T) {
 
 func TestQuitStopsUpload(t *testing.T) {
 	m, e := newTestApp(t)
-	file := filepath.Join(e.dir, "big.bin")
-	if err := os.WriteFile(file, bytes.Repeat([]byte("x"), client.PartSize+1), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	file := e.writeFile(t, "big.bin", strings.Repeat("x", client.PartSize+1))
 	blobs := func() (n int) {
 		_ = filepath.WalkDir(filepath.Join(e.data, "blobs"), func(_ string, d fs.DirEntry, err error) error {
 			if err == nil && !d.IsDir() {
@@ -570,13 +652,10 @@ func TestQuitStopsUpload(t *testing.T) {
 // TestQuitBeforeUpload presses ctrl+c after enter, before the submitMsg comes: no upload runs yet, so it quits.
 func TestQuitBeforeUpload(t *testing.T) {
 	m, e := newTestApp(t)
-	file := filepath.Join(e.dir, "a.txt")
-	if err := os.WriteFile(file, []byte("a"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	file := e.writeFile(t, "a.txt", "a")
 	m = press(t, m, "enter", "down", "enter", "u", file)
 	m, submit := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m, quit := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC}) // before the fix, a nil cancel func panicked here
+	m, quit := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC}) // the cancel func is still nil
 	if quit != nil {
 		t.Fatal("ctrl+c quit while the upload dialog is busy")
 	}
@@ -748,7 +827,7 @@ func TestFormat(t *testing.T) {
 	sizes := []struct {
 		n    int64
 		want string
-	}{{0, "0 B"}, {1023, "1023 B"}, {1024, "1.0 KiB"}, {1536, "1.5 KiB"}, {5 << 30, "5.0 GiB"}}
+	}{{0, "0 B"}, {1023, "1023 B"}, {1024, "1.0 KiB"}, {1536, "1.5 KiB"}, {1<<20 - 1, "1.0 MiB"}, {5 << 30, "5.0 GiB"}}
 	for _, tt := range sizes {
 		if got := humanSize(tt.n); got != tt.want {
 			t.Errorf("humanSize(%d): got %s, want %s", tt.n, got, tt.want)

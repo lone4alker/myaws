@@ -14,6 +14,14 @@ import (
 	"myaws/internal/s3"
 )
 
+func TestPartSize(t *testing.T) {
+	for size, want := range map[int64]int64{PartSize + 1: PartSize, PartSize * maxParts: PartSize, PartSize*maxParts + 1: PartSize + 1} {
+		if got := partSize(size); got != want || got*maxParts < size {
+			t.Errorf("partSize(%d): got %d, want %d", size, got, want)
+		}
+	}
+}
+
 func TestUpload(t *testing.T) {
 	dir := t.TempDir()
 	srv := httptest.NewServer(s3.New(dir, slog.New(slog.DiscardHandler)))

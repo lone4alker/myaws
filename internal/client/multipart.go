@@ -12,31 +12,31 @@ import (
 	"time"
 )
 
-// PartSize is the part size of Upload, as in the AWS CLI; s3d needs 5 MiB or more in each part but the last.
-const PartSize = 8 << 20
+const (
+	PartSize = 8 << 20 // the part size of Upload, as in the AWS CLI; s3d needs 5 MiB or more in each part but the last
+	maxParts = 10000   // in one upload
+)
+
+// partSize is PartSize, or more when size needs more than maxParts parts.
+func partSize(size int64) int64 { return max(PartSize, (size+maxParts-1)/maxParts) }
 
 type part struct {
 	PartNumber int
 	ETag       string
 }
 
-// Upload sends body as one PutObject up to PartSize, else as a multipart upload, because one PUT takes 5 GiB at most.
+// Upload sends body as one PutObject up to PartSize, else in parts, because one PUT takes 5 GiB at most.
 func (c *Client) Upload(ctx context.Context, bucket, key string, body io.Reader, size int64, opts PutOptions) (Written, error) {
 	if size <= PartSize {
 		return c.PutObject(ctx, bucket, key, body, size, opts)
 	}
-	return c.putInParts(ctx, bucket, key, body, size, opts)
-}
-
-// putInParts sends body in PartSize parts; if a step fails, it aborts the upload, so s3d frees the parts.
-func (c *Client) putInParts(ctx context.Context, bucket, key string, body io.Reader, size int64, opts PutOptions) (Written, error) {
 	id, err := c.createUpload(ctx, bucket, key, opts)
 	if err != nil {
 		return Written{}, err
 	}
 	w, err := c.sendParts(ctx, bucket, key, id, body, size, opts)
 	if err != nil {
-		// WithoutCancel: after a Ctrl-C, the abort must still go out.
+		// The abort frees the parts in s3d. WithoutCancel: after a Ctrl-C, it must still go out.
 		actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		return Written{}, errors.Join(err, c.abortUpload(actx, bucket, key, id))
@@ -46,8 +46,9 @@ func (c *Client) putInParts(ctx context.Context, bucket, key string, body io.Rea
 
 func (c *Client) sendParts(ctx context.Context, bucket, key, id string, body io.Reader, size int64, opts PutOptions) (Written, error) {
 	var parts []part
-	for n, off := 1, int64(0); off < size; n, off = n+1, off+PartSize {
-		etag, err := c.uploadPart(ctx, bucket, key, id, n, io.LimitReader(body, PartSize), min(PartSize, size-off))
+	ps := partSize(size)
+	for n, off := 1, int64(0); off < size; n, off = n+1, off+ps {
+		etag, err := c.uploadPart(ctx, bucket, key, id, n, io.LimitReader(body, ps), min(ps, size-off))
 		if err != nil {
 			return Written{}, err
 		}
@@ -76,7 +77,7 @@ func (c *Client) uploadPart(ctx context.Context, bucket, key, id string, n int, 
 		return "", err
 	}
 	req.ContentLength = size
-	resp, err := c.do(req)
+	resp, err := c.do(req, nil)
 	if err != nil {
 		return "", err
 	}

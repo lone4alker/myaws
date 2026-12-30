@@ -45,7 +45,8 @@ func completeXML(parts ...completePart) string {
 
 func TestMultipart(t *testing.T) {
 	h, dir := newBucket(t)
-	id := newUpload(t, h, "/photos/big.bin", withHeader("Content-Type", "text/plain"), withHeader("x-amz-meta-color", "blue"))
+	id := newUpload(t, h, "/photos/big.bin", withHeader("Content-Type", "text/plain"), withHeader("x-amz-meta-color", "blue"),
+		withHeader("Cache-Control", "max-age=60"))
 	partPath := func(n int) string { return fmt.Sprintf("/photos/big.bin?partNumber=%d&uploadId=%s", n, id) }
 	one, two := strings.Repeat("a", minPartSize), "end"
 	for _, p := range []struct {
@@ -57,36 +58,29 @@ func TestMultipart(t *testing.T) {
 		}
 		checkRefs(t, dir)
 	}
-	if got := files(t, filepath.Join(dir, "blobs")); len(got) != 2 {
-		t.Fatalf("got blobs %v, want 2: a part sent again frees the old one", got)
-	}
+	wantFiles(t, filepath.Join(dir, "blobs"), 2, "a part sent again frees the old one")
 
-	rec := do(h, http.MethodGet, "/photos/big.bin?uploadId="+id)
-	var lp listPartsResult
-	if err := xml.Unmarshal(rec.Body.Bytes(), &lp); err != nil || rec.Code != http.StatusOK {
-		t.Fatalf("ListParts: got %d %s (%v)", rec.Code, rec.Body, err)
-	}
+	lp := getXML[listPartsResult](t, h, "/photos/big.bin?uploadId="+id)
 	if len(lp.Parts) != 2 || lp.Parts[0].PartNumber != 1 || lp.Parts[0].Size != minPartSize || lp.Parts[0].ETag != `"`+etagOf(one)+`"` ||
 		lp.Parts[1].PartNumber != 2 || lp.Parts[1].Size != 3 || lp.UploadID != id {
 		t.Fatalf("ListParts: got %+v", lp)
 	}
 
-	rec = send(h, httptest.NewRequest(http.MethodPost, "/photos/big.bin?uploadId="+id,
+	rec := send(h, httptest.NewRequest(http.MethodPost, "/photos/big.bin?uploadId="+id,
 		strings.NewReader(completeXML(completePart{1, etagOf(one)}, completePart{2, etagOf(two)}))))
 	a, b := md5.Sum([]byte(one)), md5.Sum([]byte(two))
 	want := fmt.Sprintf(`"%x-2"`, md5.Sum(append(a[:], b[:]...)))
 	var res completeMultipartUploadResult
-	if err := xml.Unmarshal(rec.Body.Bytes(), &res); err != nil || rec.Code != http.StatusOK || res.ETag != want {
+	if err := xml.Unmarshal(rec.Body.Bytes(), &res); err != nil || rec.Code != http.StatusOK || res.ETag != want || res.Location != "/photos/big.bin" {
 		t.Fatalf("Complete: got %d %s (%v), want ETag %s", rec.Code, rec.Body, err, want)
 	}
 	checkRefs(t, dir)
-	if got := files(t, filepath.Join(dir, "blobs")); len(got) != 1 {
-		t.Fatalf("got blobs %v, want only the object: Complete frees the parts", got)
-	}
+	wantFiles(t, filepath.Join(dir, "blobs"), 1, "Complete frees the parts, so only the object stays")
 
 	rec = do(h, http.MethodGet, "/photos/big.bin")
 	if rec.Body.String() != one+two || rec.Header().Get("ETag") != want ||
-		rec.Header().Get("Content-Type") != "text/plain" || rec.Header().Get("x-amz-meta-color") != "blue" {
+		rec.Header().Get("Content-Type") != "text/plain" || rec.Header().Get("x-amz-meta-color") != "blue" ||
+		rec.Header().Get("Cache-Control") != "max-age=60" {
 		t.Fatalf("GET: got %d, %d bytes, headers %v", rec.Code, rec.Body.Len(), rec.Header())
 	}
 	runSteps(t, h, []step{
@@ -133,9 +127,7 @@ func TestMultipartErrors(t *testing.T) {
 		t.Fatalf("GET /photos/k: got %d %q, want %q", rec.Code, rec.Body, tail)
 	}
 	checkRefs(t, dir)
-	if got := files(t, filepath.Join(dir, "blobs")); len(got) != 1 {
-		t.Fatalf("got blobs %v, want only the object: Complete drops part 1, and Abort frees its part", got)
-	}
+	wantFiles(t, filepath.Join(dir, "blobs"), 1, "Complete drops part 1, and Abort frees its part, so only the object stays")
 }
 
 func TestDeleteBucketDropsUploads(t *testing.T) {
@@ -151,7 +143,5 @@ func TestDeleteBucketDropsUploads(t *testing.T) {
 		{"photos2 keeps its upload", "GET", "/photos2/k?uploadId=" + id2, "", 200, ""},
 	})
 	checkRefs(t, dir)
-	if got := files(t, filepath.Join(dir, "blobs")); len(got) != 1 {
-		t.Fatalf("got blobs %v, want only the part in photos2", got)
-	}
+	wantFiles(t, filepath.Join(dir, "blobs"), 1, "only the part in photos2 stays")
 }

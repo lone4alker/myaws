@@ -22,7 +22,6 @@ var hints = map[string]string{
 	"NoSuchBucket":            "the bucket does not exist",
 	"NoSuchKey":               "the object does not exist",
 	"NoSuchVersion":           "the version does not exist",
-	"NotImplemented":          "s3d is older than the TUI: restart the gateway", // the TUI sends only requests that its own s3d serves
 	"PreconditionFailed":      "the object changed: try again",
 }
 
@@ -50,7 +49,7 @@ func humanSize(n int64) string {
 	f, unit := float64(n), ""
 	for _, u := range []string{"KiB", "MiB", "GiB", "TiB"} {
 		f, unit = f/1024, u
-		if f < 1024 {
+		if f < 1023.95 { // above it, %.1f prints 1024.0
 			break
 		}
 	}

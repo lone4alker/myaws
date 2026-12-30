@@ -17,8 +17,7 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-// checkRefs checks that each count equals its rows (objects and parts), each row has its
-// blob on disk, each blob has a count, and nothing waits in tableGC or tmp/.
+// checkRefs checks that counts equal rows, rows have blobs, blobs have counts, and tableGC and tmp/ are empty.
 func checkRefs(t *testing.T, dir string) {
 	t.Helper()
 	rows, refs := map[string]uint64{}, map[string]uint64{}
@@ -92,8 +91,7 @@ func TestRefCounts(t *testing.T) {
 	}
 }
 
-// FuzzRefCounts runs random PUT, overwrite and DELETE steps. Bits of each byte:
-// 0x80 DELETE, 0x0c which of 4 bodies, 0x03 which of 4 keys.
+// FuzzRefCounts runs one random step per byte: 0x80 is DELETE, else PUT; 0x0c picks the body and 0x03 the key.
 func FuzzRefCounts(f *testing.F) {
 	f.Add([]byte{0x00, 0x01, 0x80, 0x81}) // same bytes under two keys, then delete both
 	f.Add([]byte{0x00, 0x04, 0x00, 0x80}) // overwrite with new bytes, then with the old ones
@@ -127,8 +125,7 @@ func TestGetMissingBlob(t *testing.T) {
 	runSteps(t, h, []step{{"row without its blob", "GET", "/photos/k", "", 500, "InternalError"}})
 }
 
-// TestCollectRetriesOpenBlob checks that a blob a reader holds open waits in tableGC
-// (Windows cannot remove an open file) and that the next collect removes it.
+// TestCollectRetriesOpenBlob: Windows cannot remove an open blob, so it waits in tableGC for the next collect.
 func TestCollectRetriesOpenBlob(t *testing.T) {
 	h, dir := newBucket(t)
 	put(h, "/photos/a", "held")

@@ -1,6 +1,4 @@
-// Package gateway is the entry point to one service. For each request it
-// starts the service, forwards the request, and stops the service after the
-// response.
+// Package gateway forwards each request to a service that it starts for that request and stops after it.
 package gateway
 
 import (

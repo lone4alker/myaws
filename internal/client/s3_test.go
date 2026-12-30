@@ -95,6 +95,38 @@ func TestObjects(t *testing.T) {
 	}
 }
 
+func TestCopyObject(t *testing.T) {
+	c := newClient(t)
+	ctx := t.Context()
+	etag := putString(t, c, "2024/a b?100%", "hello", PutOptions{Type: "text/plain", Meta: map[string]string{"color": "blue"}})
+	if got, err := c.CopyObject(ctx, "photos", "2024/a b?100%", "photos", "b", false, PutOptions{}); err != nil || got != etag {
+		t.Fatalf("CopyObject: got ETag %q (%v), want %q", got, err, etag)
+	}
+	if _, err := c.CopyObject(ctx, "photos", "2024/a b?100%", "photos", "c", true, PutOptions{Type: "image/png"}); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{"b": "text/plain blue", "c": "image/png "} {
+		o, err := c.HeadObject(ctx, "photos", key)
+		if got := o.Type + " " + o.Meta["color"]; err != nil || got != want {
+			t.Errorf("HeadObject %s: got %q (%v), want %q", key, got, err, want)
+		}
+	}
+	if got := getString(t, c, "b", ""); got != "hello" {
+		t.Fatalf("GetObject of the copy: got %q", got)
+	}
+
+	_, putErr := c.PutObject(ctx, "photos", "b", strings.NewReader("x"), 1, PutOptions{IfNoneMatch: true})
+	_, copyErr := c.CopyObject(ctx, "photos", "b", "photos", "c", false, PutOptions{IfMatch: `"nope"`})
+	for _, err := range []error{putErr, copyErr} {
+		if e, ok := errors.AsType[*Error](err); !ok || e.Code != "PreconditionFailed" {
+			t.Fatalf("got %v, want PreconditionFailed", err)
+		}
+	}
+	if _, err := c.PutObject(ctx, "photos", "b", strings.NewReader("x"), 1, PutOptions{IfMatch: etag}); err != nil {
+		t.Fatalf("PutObject with the right If-Match: %v", err)
+	}
+}
+
 func TestListObjects(t *testing.T) {
 	c := newClient(t)
 	for _, k := range []string{"2024/a.jpg", "2024/trip/b.jpg", "readme.txt"} {

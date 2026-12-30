@@ -23,7 +23,7 @@ func newUpload(dir string, keys keyMap, rows int) upload {
 	fp.AutoHeight = false
 	fp.ShowPermissions = false
 	fp.Styles = pickerStyles()
-	fp.KeyMap.Back = key.NewBinding(key.WithKeys("backspace", "h", "left"), key.WithHelp("⌫ h", "parent folder"))
+	fp.KeyMap.Back = key.NewBinding(key.WithKeys("backspace", "h", "left"), key.WithHelp("backspace h", "parent folder"))
 	fp.KeyMap.Open.SetHelp("enter", "open folder")
 	fp.KeyMap.Select.SetHelp("enter", "pick the file")
 	return upload{picker: fp, keys: keys}.resize(rows)

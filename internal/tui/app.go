@@ -33,9 +33,7 @@ const (
 	onList
 )
 
-// app lays out the panes: Services, then the list of the open service, then Details,
-// with a footer line and, at times, a dialog on top. Keys go to the top screen;
-// other messages always go to the browser.
+// app joins the panes, the footer and the dialog; keys go to the top screen, other messages to the browser.
 type app struct {
 	services services
 	browser  browser
@@ -69,6 +67,9 @@ func (a app) dialogWidth() int { return min(a.width-8, 76) }
 func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
+		if a.browser.kind == bad && a.browser.confirm == nil {
+			a.browser.setStatus(info, "") // an error is about the last action: the next key drops it
+		}
 		return a.key(msg)
 	case tea.WindowSizeMsg:
 		a.width, a.height = msg.Width, msg.Height
@@ -91,14 +92,31 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 	case viewMsg:
 		a.viewing, a.viewer = true, newViewer(msg, a.keys, a.rows())
-	case submitMsg:
+	case doneMsg:
+		if e, ok := a.browser.selected(); ok && a.viewing {
+			msg.focus = e.key // d and c in the viewer act on the selected row: keep it on the viewed object
+		}
 		var cmd tea.Cmd
 		a.browser, cmd = a.browser.Update(msg)
-		return a, func() tea.Msg { return replyMsg{cmd()} }
+		return a, cmd
+	case submitMsg:
+		if msg.kind == uploadDialog {
+			msg.progress = make(chan progress, 1)
+		}
+		var cmd tea.Cmd
+		a.browser, cmd = a.browser.Update(msg)
+		return a, tea.Batch(func() tea.Msg { return replyMsg{cmd()} }, waitProgress(msg.progress))
+	case progressMsg:
+		if !a.dialog.busy {
+			return a, nil // the reply came first: the upload is over
+		}
+		a.dialog.progress = msg.progress
+		a.browser.setStatus(info, fmt.Sprintf("uploading %s… %d%%", client.Printable(msg.target), msg.percent()))
+		return a, waitProgress(msg.ch)
 	case replyMsg:
 		a.dialog.busy = false
 		if e, failed := msg.msg.(errMsg); failed {
-			a.dialog.err = client.Printable(e.err.Error())
+			a.dialog = a.dialog.failed(e.err)
 		} else {
 			a.asking = false
 		}
@@ -133,6 +151,8 @@ func (a app) key(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.viewing = false
 		case key.Matches(msg, a.keys.Download):
 			a.browser, cmd = a.browser.Update(msg)
+		case key.Matches(msg, a.keys.Copy):
+			a = a.askCopy()
 		default:
 			a.viewer = a.viewer.Update(msg)
 		}
@@ -144,13 +164,15 @@ func (a app) key(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		} else {
 			a.focus = onServices
 		}
-	case a.dialog.busy && key.Matches(msg, a.keys.Upload, a.keys.NewBucket):
+	case a.dialog.busy && key.Matches(msg, a.keys.Upload, a.keys.Copy, a.keys.NewBucket):
 		a.asking = true // its request still runs: show that dialog again, not a new one
 	case key.Matches(msg, a.keys.Upload) && a.browser.bucket == "":
 		a.browser.setStatus(info, "open a bucket to upload a file into it") // an object lives in a bucket
 	case key.Matches(msg, a.keys.Upload):
 		a.focus = onList
 		a.asking, a.dialog = true, newUploadDialog(a.browser.bucket+"/"+a.browser.prefix, a.browser.dir, a.keys, a.dialogWidth())
+	case key.Matches(msg, a.keys.Copy) && a.focus == onList && a.browser.bucket != "":
+		a = a.askCopy()
 	case key.Matches(msg, a.keys.NewBucket):
 		a.opened, a.focus = true, onList
 		a.asking, a.dialog = true, newBucketDialog(a.keys, a.dialogWidth())
@@ -166,8 +188,15 @@ func (a app) key(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return a, cmd
 }
 
-// widths splits the window into the Services, list and Details panes.
-// Details is 0 when the window is too narrow for it.
+// askCopy opens the copy dialog for the selected object; the viewer shows that object too.
+func (a app) askCopy() app {
+	if e, ok := a.browser.selected(); ok && !e.dir {
+		a.asking, a.dialog = true, newCopyDialog(a.browser.bucket, e.key, a.keys, a.dialogWidth())
+	}
+	return a
+}
+
+// widths gives the Services, list and Details widths; Details is 0 in a narrow window.
 func (a app) widths() (int, int, int) {
 	rest := a.width - servicesWidth
 	details := rest * 3 / 8
@@ -231,7 +260,7 @@ func (a app) panes() []string {
 func (a app) commands() string {
 	switch {
 	case a.viewing:
-		return hint("d", "download")
+		return hint("c", "copy", "d", "download")
 	case !a.opened || a.picking:
 		return ""
 	case a.browser.bucket == "":
@@ -248,7 +277,7 @@ func (a app) footer() string {
 		return ansi.Truncate(ask+"   "+hint("y", "delete", "n", "keep"), a.width, "…")
 	}
 	pos, name := b.where()
-	keys := hint("enter", "open", "⌫", "back", "r", "refresh", "?", "keys", "q", "quit")
+	keys := hint("enter", "open", "esc", "back", "r", "refresh", "?", "keys", "q", "quit")
 	switch {
 	case a.picking:
 		pos, name, keys = "pick", client.Printable(a.upload.picker.CurrentDirectory), hint("esc", "back")

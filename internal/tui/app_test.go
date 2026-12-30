@@ -1,8 +1,11 @@
 package tui
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -23,13 +26,17 @@ import (
 
 // flaky is a gateway that can stop: while down, a request fails as if nothing listens.
 type flaky struct {
-	down bool
-	next http.RoundTripper
+	down  bool
+	parts int // UploadPart requests
+	next  http.RoundTripper
 }
 
 func (f *flaky) RoundTrip(r *http.Request) (*http.Response, error) {
 	if f.down {
 		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	}
+	if r.URL.Query().Has("partNumber") {
+		f.parts++
 	}
 	return f.next.RoundTrip(r)
 }
@@ -40,8 +47,7 @@ type env struct {
 	c   *client.Client
 }
 
-// newEnv starts a real s3 handler with two buckets: archive holds data that is not plain
-// text, and photos holds folders and objects.
+// newEnv starts a real s3 handler: archive holds data that is not plain text, photos holds folders and objects.
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	srv := httptest.NewServer(s3.New(t.TempDir(), slog.New(slog.DiscardHandler)))
@@ -81,8 +87,7 @@ func newTestApp(t *testing.T) (tea.Model, *env) {
 	return e.start(t), e
 }
 
-// settle runs cmd like the Bubble Tea loop does: each message goes back into Update,
-// until no command is left.
+// settle runs cmd as the Bubble Tea loop does: each message goes back into Update until no command is left.
 func settle(t *testing.T, m tea.Model, cmd tea.Cmd) tea.Model {
 	t.Helper()
 	queue := run(cmd)
@@ -287,7 +292,10 @@ func TestDownloadAndDelete(t *testing.T) {
 	wantView(t, m, "a folder is only a key prefix")
 
 	m = press(t, m, "backspace", "x", "y")
-	wantView(t, m, "BucketNotEmpty")
+	wantView(t, m, "✗ the bucket is not empty")
+	if v := press(t, m, "down").View(); strings.Contains(v, "✗") {
+		t.Fatalf("the next key did not drop the error:\n%s", v)
+	}
 }
 
 func TestUploadDialog(t *testing.T) {
@@ -361,7 +369,7 @@ func TestDialogWaitsForItsReply(t *testing.T) {
 func TestNewBucket(t *testing.T) {
 	m, _ := newTestApp(t)
 	m = press(t, m, "enter", "n", "Bad_Name", "enter")
-	if a := m.(app); !a.asking || !strings.Contains(a.dialog.err, "InvalidBucketName") {
+	if a := m.(app); !a.asking || !strings.Contains(a.dialog.err, "lowercase letters") {
 		t.Fatalf("the dialog does not show the error: open %v, error %q", a.asking, a.dialog.err)
 	}
 	if m = press(t, m, "ctrl+u", "logs", "enter"); m.(app).asking {
@@ -373,11 +381,159 @@ func TestNewBucket(t *testing.T) {
 	wantView(t, m, "✓ created bucket logs")
 }
 
+func TestCopyAndReplace(t *testing.T) {
+	m, e := newTestApp(t)
+	m = press(t, m, "enter", "down", "enter", "down", "down", "c")
+	wantView(t, m, "Copy an object", "From", "photos/readme.txt")
+	m = press(t, m, "enter") // To starts at the source
+	wantView(t, m, "✗ to copy an object onto itself, change its type or metadata")
+	if v := m.View(); strings.Contains(v, "request ID") || strings.Contains(v, "PUT /") {
+		t.Fatalf("the error is not short:\n%s", v)
+	}
+	if v := press(t, m, "esc").View(); strings.Contains(v, "✗") {
+		t.Fatalf("the error stays after the dialog closed:\n%s", v)
+	}
+	m = press(t, m, "ctrl+u", "photos/backup/x.txt", "enter")
+	wantView(t, m, "photos/backup/x.txt exists. Press enter again to replace it.")
+	if _, err := e.c.PutObject(t.Context(), "photos", "backup/x.txt", strings.NewReader("changed"), 7, client.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	m = press(t, m, "enter") // If-Match fails: the object is not the one that the user agreed to replace
+	if o, _ := e.c.HeadObject(t.Context(), "photos", "backup/x.txt"); o.Size != 7 || !m.(app).asking {
+		t.Fatalf("a changed object was replaced: size %d, dialog %v", o.Size, m.(app).asking)
+	}
+	wantView(t, m, "photos/backup/x.txt exists")
+	if m = press(t, m, "enter"); m.(app).asking {
+		t.Fatal("the dialog is still open after the copy")
+	}
+	wantView(t, m, "✓ copied to photos/backup/x.txt")
+	if o, err := e.c.HeadObject(t.Context(), "photos", "backup/x.txt"); err != nil || o.Type != "text/plain" || o.Meta["team"] != "docs" {
+		t.Fatalf("the copy: %+v, %v", o, err)
+	}
+
+	m = press(t, m, "c", "ctrl+u", "archive/docs/", "enter")
+	if _, err := e.c.HeadObject(t.Context(), "archive", "docs/readme.txt"); err != nil || m.(app).asking {
+		t.Fatalf("a To that ends in / does not get the name of the source: %v", err)
+	}
+
+	file := filepath.Join(e.dir, "readme.txt")
+	if err := os.WriteFile(file, []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m = press(t, m, "u", file, "enter")
+	wantView(t, m, "photos/readme.txt exists")
+	if o, _ := e.c.HeadObject(t.Context(), "photos", "readme.txt"); o.Size != 10 {
+		t.Fatalf("the upload replaced the object before the user agreed: size %d", o.Size)
+	}
+	if m = press(t, m, "enter"); m.(app).asking {
+		t.Fatal("the dialog is still open after the second enter")
+	}
+	if o, err := e.c.HeadObject(t.Context(), "photos", "readme.txt"); err != nil || o.Size != 3 {
+		t.Fatalf("the upload did not replace the object: %+v, %v", o, err)
+	}
+}
+
+func TestCopyNewMetadata(t *testing.T) {
+	m, e := newTestApp(t)
+	m = press(t, m, "enter", "down", "enter", "down", "down", "enter") // the viewer of photos/readme.txt
+	wantView(t, m, "c copy")
+	m = press(t, m, "c", "ctrl+u", "photos/page.html", "tab", "text/html", "tab", "color", "enter")
+	wantView(t, m, "Copy an object", "type the metadata as name=value")
+	m = press(t, m, "=red, size = big", "enter")
+	o, err := e.c.HeadObject(t.Context(), "photos", "page.html")
+	if err != nil || o.Type != "text/html" || !maps.Equal(o.Meta, map[string]string{"color": "red", "size": "big"}) {
+		t.Fatalf("the copy with a new type and metadata: %+v, %v", o, err)
+	}
+	if !m.(app).viewing {
+		t.Fatal("the copy closed the viewer")
+	}
+
+	m = press(t, m, "c", "tab", "text/markdown", "enter", "enter") // a copy onto itself changes the type
+	if o, err := e.c.HeadObject(t.Context(), "photos", "readme.txt"); err != nil || o.Type != "text/markdown" || len(o.Meta) != 0 {
+		t.Fatalf("the copy onto itself: %+v, %v", o, err)
+	}
+}
+
+func TestBigUploadAsksFirst(t *testing.T) {
+	m, e := newTestApp(t)
+	file := filepath.Join(e.dir, "big.bin")
+	if err := os.WriteFile(file, bytes.Repeat([]byte("x"), client.PartSize+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m = press(t, m, "enter", "down", "enter", "u", file, "enter")
+	m = press(t, m, "u", file, "enter")
+	wantView(t, m, "photos/big.bin exists")
+	if e.gw.parts != 2 {
+		t.Fatalf("the upload sent parts before it asked: %d parts, want 2", e.gw.parts)
+	}
+	if m = press(t, m, "enter"); m.(app).asking || e.gw.parts != 4 {
+		t.Fatalf("the replace: dialog %v, %d parts, want 4", m.(app).asking, e.gw.parts)
+	}
+}
+
+func TestUploadTypeAndMeta(t *testing.T) {
+	m, e := newTestApp(t)
+	file := filepath.Join(e.dir, "notes.md")
+	if err := os.WriteFile(file, []byte("# hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m = press(t, m, "enter", "down", "enter", "u", file, "tab", "tab", "text/x-notes", "tab", "team", "enter")
+	wantView(t, m, "Upload a file", "type the metadata as name=value")
+	if m = press(t, m, "=docs", "enter"); m.(app).asking {
+		t.Fatal("the dialog is still open after the upload")
+	}
+	o, err := e.c.HeadObject(t.Context(), "photos", "notes.md")
+	if err != nil || o.Type != "text/x-notes" || !maps.Equal(o.Meta, map[string]string{"team": "docs"}) {
+		t.Fatalf("the upload with a type and metadata: %+v, %v", o, err)
+	}
+}
+
+func TestUploadProgress(t *testing.T) {
+	m, e := newTestApp(t)
+	file := filepath.Join(e.dir, "big.bin")
+	if err := os.WriteFile(file, bytes.Repeat([]byte("x"), 3<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m = press(t, m, "enter", "down", "enter", "u", file)
+	m, submit := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m, put := m.Update(submit())
+	batch := put().(tea.BatchMsg)         // the reply of the upload, and the wait for its reports
+	reply, last := batch[0](), batch[1]() // the upload ends; its last report waits in the channel
+	if p, ok := last.(progressMsg); !ok || p.sent != 3<<20 || p.target != "photos/big.bin" {
+		t.Fatalf("the last report: %+v, want all 3 MiB of photos/big.bin", last)
+	}
+	m, next := m.Update(progressMsg{progress{"photos/big.bin", 1 << 20, 3 << 20}, last.(progressMsg).ch})
+	wantView(t, m, "Sending… 33% · 1.0 MiB of 3.0 MiB", "uploading photos/big.bin… 33%")
+	if next == nil {
+		t.Fatal("the TUI does not wait for the next report")
+	}
+	m = settle(t, m, func() tea.Msg { return reply })
+	m, next = m.Update(last)
+	if next != nil {
+		t.Fatal("the TUI waits for reports after the upload ended")
+	}
+	wantView(t, m, "✓ uploaded photos/big.bin (3.0 MiB)") // a late report does not hide the result
+}
+
+func TestProgressReader(t *testing.T) {
+	ch := make(chan progress, 1)
+	pr := &progressReader{r: strings.NewReader("hello world"), p: progress{total: 11}, ch: ch}
+	if _, err := io.Copy(io.Discard, io.LimitReader(pr, 4)); err != nil { // nobody takes the reports: a send must not block
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(io.Discard, pr); err != nil {
+		t.Fatal(err)
+	}
+	if p := <-ch; p.sent != 11 || p.percent() != 100 || len(ch) != 0 {
+		t.Fatalf("got %+v and %d more reports, want only the latest: 11 bytes, 100%%", p, len(ch))
+	}
+}
+
 func TestActions(t *testing.T) {
 	m, _ := newTestApp(t)
 	wantView(t, m, "enter open", "r refresh", "? keys", "q quit")
 	m = press(t, m, "enter")
-	wantView(t, m, "n new bucket · x delete", "⌫ back")
+	wantView(t, m, "n new bucket · x delete", "esc back")
 	m = press(t, m, "u") // the bucket list: no bucket is open to upload into
 	if title := strings.Split(m.View(), "\n")[1]; m.(app).asking || strings.Contains(title, "u upload") {
 		t.Fatalf("upload is offered outside a bucket: dialog %v, title %q", m.(app).asking, title)
@@ -426,8 +582,7 @@ func TestRow(t *testing.T) {
 	}
 }
 
-// TestLayout checks that the view fills the window exactly, with and without the dialog,
-// and that a narrow window has no details pane.
+// TestLayout checks that the view fills the window, with and without a dialog, and that a narrow one has no Details.
 func TestLayout(t *testing.T) {
 	m, _ := newTestApp(t)
 	m = press(t, m, "enter")

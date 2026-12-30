@@ -16,6 +16,7 @@ const metaPrefix = "x-amz-meta-"
 
 var errNoKey = errors.New("client: an object operation needs a key")
 
+// Bucket is one bucket of ListBuckets.
 type Bucket struct {
 	Name    string
 	Created time.Time `xml:"CreationDate"`
@@ -31,9 +32,14 @@ type Object struct {
 	Meta         map[string]string `xml:"-"`
 }
 
+// PutOptions are the optional headers of a write.
 type PutOptions struct {
 	Type string            // Content-Type; s3d stores binary/octet-stream when it is empty
 	Meta map[string]string // sent as x-amz-meta-<name>
+
+	// The conditions fail the write with PreconditionFailed; s3d checks them when the write commits.
+	IfNoneMatch bool   // If-None-Match: *: the key must not exist
+	IfMatch     string // If-Match: the object must have this ETag
 }
 
 func (o PutOptions) set(h http.Header) {
@@ -45,22 +51,35 @@ func (o PutOptions) set(h http.Header) {
 	}
 }
 
+func (o PutOptions) setConditions(h http.Header) {
+	if o.IfNoneMatch {
+		h.Set("If-None-Match", "*")
+	}
+	if o.IfMatch != "" {
+		h.Set("If-Match", o.IfMatch)
+	}
+}
+
+// ListInput selects the keys of one ListObjects page.
 type ListInput struct {
 	Prefix, Delimiter, StartAfter string
 	Token                         string // NextToken of the page before
 	MaxKeys                       int    // 0 means the s3d default, 1000
 }
 
+// ListPage is one page of ListObjects.
 type ListPage struct {
 	Objects   []Object `xml:"Contents"`
 	Prefixes  []string `xml:"CommonPrefixes>Prefix"`
 	NextToken string   `xml:"NextContinuationToken"` // empty on the last page
 }
 
+// CreateBucket creates a bucket; a PUT into a bucket that does not exist fails.
 func (c *Client) CreateBucket(ctx context.Context, bucket string) error {
 	return c.send(c.request(ctx, http.MethodPut, bucket, "", nil, nil))
 }
 
+// HeadBucket returns nil if the bucket exists.
 func (c *Client) HeadBucket(ctx context.Context, bucket string) error {
 	return c.send(c.request(ctx, http.MethodHead, bucket, "", nil, nil))
 }
@@ -70,6 +89,7 @@ func (c *Client) DeleteBucket(ctx context.Context, bucket string) error {
 	return c.send(c.request(ctx, http.MethodDelete, bucket, "", nil, nil))
 }
 
+// ListBuckets returns all buckets, sorted by name.
 func (c *Client) ListBuckets(ctx context.Context) ([]Bucket, error) {
 	var out struct {
 		Buckets []Bucket `xml:"Buckets>Bucket"`
@@ -88,12 +108,30 @@ func (c *Client) PutObject(ctx context.Context, bucket, key string, body io.Read
 	}
 	req.ContentLength = size
 	opts.set(req.Header)
+	opts.setConditions(req.Header)
 	resp, err := c.do(req)
 	if err != nil {
 		return "", err
 	}
 	resp.Body.Close()
 	return resp.Header.Get("ETag"), nil
+}
+
+// CopyObject copies srcBucket/srcKey to bucket/key; replace takes the Content-Type and Meta from opts.
+func (c *Client) CopyObject(ctx context.Context, srcBucket, srcKey, bucket, key string, replace bool, opts PutOptions) (string, error) {
+	req, err := c.objectRequest(ctx, http.MethodPut, bucket, key, nil, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("x-amz-copy-source", url.PathEscape(srcBucket)+"/"+url.PathEscape(srcKey))
+	if replace {
+		req.Header.Set("x-amz-metadata-directive", "REPLACE")
+		opts.set(req.Header)
+	}
+	opts.setConditions(req.Header)
+	var out struct{ ETag string }
+	err = c.sendXML(req, nil, &out)
+	return out.ETag, err
 }
 
 // GetObject returns the bytes of the object. rng is a Range header such as "bytes=0-99", or "".
@@ -112,6 +150,7 @@ func (c *Client) GetObject(ctx context.Context, bucket, key, rng string) (io.Rea
 	return resp.Body, nil
 }
 
+// HeadObject returns the size, ETag, type and metadata of an object, without its bytes.
 func (c *Client) HeadObject(ctx context.Context, bucket, key string) (Object, error) {
 	req, err := c.objectRequest(ctx, http.MethodHead, bucket, key, nil, nil)
 	if err != nil {
@@ -154,8 +193,7 @@ func (c *Client) ListObjects(ctx context.Context, bucket string, in ListInput) (
 	return page, c.getXML(ctx, bucket, q, &page)
 }
 
-// request builds a path-style URL: /bucket/key. PathEscape also escapes "/",
-// so no proxy can clean a key such as "a//b" or "x/../y".
+// request builds the URL /bucket/key; PathEscape also escapes "/", so no proxy cleans a key such as "a//b".
 func (c *Client) request(ctx context.Context, method, bucket, key string, q url.Values, body io.Reader) (*http.Request, error) {
 	u := c.endpoint + "/" + url.PathEscape(bucket)
 	if key != "" {

@@ -57,9 +57,7 @@ func (v viewer) where() (string, string) {
 	return fmt.Sprintf("line %d/%d", min(v.cur.i+1, len(v.lines)), len(v.lines)), v.name
 }
 
-// textLines splits data into printable lines, or reports false when data is not UTF-8 text.
-// Object data is untrusted, so a line with an escape sequence shows quoted.
-// cut means data stops at viewLimit, so its last rune can be incomplete.
+// textLines splits untrusted data into printable lines, or false if it is not UTF-8; cut allows a broken last rune.
 func textLines(data []byte, cut bool) ([]string, bool) {
 	for i := 0; cut && i < utf8.UTFMax-1 && !utf8.Valid(data); i++ {
 		data = data[:len(data)-1]

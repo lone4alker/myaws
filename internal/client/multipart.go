@@ -12,8 +12,7 @@ import (
 	"time"
 )
 
-// PartSize is the part size of a multipart upload, as in the AWS CLI.
-// s3d needs 5 MiB at least in each part but the last.
+// PartSize is the part size of Upload, as in the AWS CLI; s3d needs 5 MiB or more in each part but the last.
 const PartSize = 8 << 20
 
 type part struct {
@@ -21,8 +20,7 @@ type part struct {
 	ETag       string
 }
 
-// Upload sends size bytes of body and returns the ETag: one PutObject up to PartSize, and a
-// multipart upload above it, because one PUT takes 5 GiB at most. The CLI and the TUI use it.
+// Upload sends body as one PutObject up to PartSize, else as a multipart upload, because one PUT takes 5 GiB at most.
 func (c *Client) Upload(ctx context.Context, bucket, key string, body io.Reader, size int64, opts PutOptions) (string, error) {
 	if size <= PartSize {
 		return c.PutObject(ctx, bucket, key, body, size, opts)
@@ -30,14 +28,13 @@ func (c *Client) Upload(ctx context.Context, bucket, key string, body io.Reader,
 	return c.putInParts(ctx, bucket, key, body, size, opts)
 }
 
-// putInParts sends body as a multipart upload of PartSize parts. If a step fails,
-// it aborts the upload, so s3d frees the parts.
+// putInParts sends body in PartSize parts; if a step fails, it aborts the upload, so s3d frees the parts.
 func (c *Client) putInParts(ctx context.Context, bucket, key string, body io.Reader, size int64, opts PutOptions) (string, error) {
 	id, err := c.createUpload(ctx, bucket, key, opts)
 	if err != nil {
 		return "", err
 	}
-	etag, err := c.sendParts(ctx, bucket, key, id, body, size)
+	etag, err := c.sendParts(ctx, bucket, key, id, body, size, opts)
 	if err != nil {
 		// WithoutCancel: after a Ctrl-C, the abort must still go out.
 		actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -47,7 +44,7 @@ func (c *Client) putInParts(ctx context.Context, bucket, key string, body io.Rea
 	return etag, nil
 }
 
-func (c *Client) sendParts(ctx context.Context, bucket, key, id string, body io.Reader, size int64) (string, error) {
+func (c *Client) sendParts(ctx context.Context, bucket, key, id string, body io.Reader, size int64, opts PutOptions) (string, error) {
 	var parts []part
 	for n, off := 1, int64(0); off < size; n, off = n+1, off+PartSize {
 		etag, err := c.uploadPart(ctx, bucket, key, id, n, io.LimitReader(body, PartSize), min(PartSize, size-off))
@@ -56,7 +53,7 @@ func (c *Client) sendParts(ctx context.Context, bucket, key, id string, body io.
 		}
 		parts = append(parts, part{n, etag})
 	}
-	return c.completeUpload(ctx, bucket, key, id, parts)
+	return c.completeUpload(ctx, bucket, key, id, parts, opts)
 }
 
 func (c *Client) createUpload(ctx context.Context, bucket, key string, opts PutOptions) (string, error) {
@@ -87,7 +84,8 @@ func (c *Client) uploadPart(ctx context.Context, bucket, key, id string, n int, 
 	return resp.Header.Get("ETag"), nil
 }
 
-func (c *Client) completeUpload(ctx context.Context, bucket, key, id string, parts []part) (string, error) {
+// completeUpload sends the conditions of opts: s3d checks them at Complete, not at Create.
+func (c *Client) completeUpload(ctx context.Context, bucket, key, id string, parts []part, opts PutOptions) (string, error) {
 	body, err := xml.Marshal(struct {
 		XMLName xml.Name `xml:"CompleteMultipartUpload"`
 		Parts   []part   `xml:"Part"`
@@ -96,8 +94,12 @@ func (c *Client) completeUpload(ctx context.Context, bucket, key, id string, par
 		return "", err
 	}
 	req, err := c.objectRequest(ctx, http.MethodPost, bucket, key, url.Values{"uploadId": {id}}, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	opts.setConditions(req.Header)
 	var out struct{ ETag string }
-	err = c.sendXML(req, err, &out)
+	err = c.sendXML(req, nil, &out)
 	return out.ETag, err
 }
 

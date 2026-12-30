@@ -1,9 +1,37 @@
 package tui
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
+	"net/http"
 	"time"
+
+	"myaws/internal/client"
 )
+
+// hints are short TUI texts for the wire errors that a TUI action can get.
+var hints = map[string]string{
+	"BucketAlreadyOwnedByYou": "the bucket exists",
+	"BucketNotEmpty":          "the bucket is not empty: delete its objects first",
+	"EntityTooLarge":          "the file is too large",
+	"InvalidBucketName":       "use 3 to 63 lowercase letters, digits, dots and hyphens",
+	"InvalidRequest":          "to copy an object onto itself, change its type or metadata",
+	"KeyTooLongError":         "the key is too long",
+	"MetadataTooLarge":        "the metadata is too large",
+	"NoSuchBucket":            "the bucket does not exist",
+	"NoSuchKey":               "the object does not exist",
+	"PreconditionFailed":      "the object changed: try again",
+}
+
+// brief is err in a few words: the TUI drops the method, the path, the HTTP status and the request ID.
+func brief(err error) string {
+	e, ok := errors.AsType[*client.Error](err)
+	if !ok {
+		return client.Printable(err.Error())
+	}
+	return cmp.Or(hints[e.Code], e.Code, http.StatusText(e.Status))
+}
 
 func humanSize(n int64) string {
 	if n < 1024 {

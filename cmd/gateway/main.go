@@ -1,6 +1,4 @@
-// Command gateway is the entry point to myaws. It listens on the port of each
-// service below. For each request it starts cmd/<name>d, forwards the request,
-// and stops the service after the response: go run ./cmd/gateway
+// Command gateway forwards each request to a service that it starts for that request: go run ./cmd/gateway
 package main
 
 import (

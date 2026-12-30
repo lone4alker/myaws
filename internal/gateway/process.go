@@ -10,8 +10,7 @@ import (
 	"time"
 )
 
-// Build compiles myaws/cmd/<name>d into dir. Exec runs that binary, not
-// "go run", because killing "go run" leaves its child running.
+// Build compiles myaws/cmd/<name>d into dir; a kill of "go run" leaves its child alive, so Exec runs this binary.
 func Build(ctx context.Context, dir, name string) error {
 	out, err := exec.CommandContext(ctx, "go", "build", "-o", dir, "myaws/cmd/"+name+"d").CombinedOutput()
 	if err != nil {
@@ -20,8 +19,7 @@ func Build(ctx context.Context, dir, name string) error {
 	return nil
 }
 
-// Exec returns a StartFunc that runs dir/<name>d, as Build made it, on a free
-// loopback port.
+// Exec returns a StartFunc that runs dir/<name>d from Build on a free loopback port.
 func Exec(dir string) StartFunc {
 	return func(ctx context.Context, name string) (string, func(), error) {
 		addr, err := freeAddr()
@@ -46,12 +44,12 @@ func Exec(dir string) StartFunc {
 }
 
 // freeAddr returns a loopback address where nothing listens now.
-// shortcut: another program can take the port before the service binds it; hand the listener to the service if that happens.
 func freeAddr() (string, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return "", fmt.Errorf("finding a free port: %w", err)
 	}
+	// shortcut: another program can take the port before the service binds it; hand the listener over if that happens.
 	return ln.Addr().String(), ln.Close()
 }
 

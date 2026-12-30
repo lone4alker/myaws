@@ -42,23 +42,33 @@ type step struct {
 func runSteps(t *testing.T, h http.Handler, steps []step) {
 	t.Helper()
 	for _, st := range steps {
-		t.Run(st.name, func(t *testing.T) {
-			rec := send(h, httptest.NewRequest(st.method, st.path, strings.NewReader(st.body)))
-			if rec.Code != st.wantStatus {
-				t.Fatalf("got %d %s, want %d", rec.Code, rec.Body, st.wantStatus)
-			}
-			if st.method == http.MethodHead && rec.Body.Len() != 0 {
-				t.Fatalf("HEAD has a body: %s", rec.Body)
-			}
-			if st.wantCode == "" {
-				return
-			}
-			var e errorBody
-			if err := xml.Unmarshal(rec.Body.Bytes(), &e); err != nil || e.Code != st.wantCode {
-				t.Fatalf("got code %q (%v), want %q", e.Code, err, st.wantCode)
-			}
-		})
+		st.run(t, h, nil)
 	}
+}
+
+// run sends the request of st with header, and checks the reply.
+func (st step) run(t *testing.T, h http.Handler, header map[string]string) {
+	t.Helper()
+	t.Run(st.name, func(t *testing.T) {
+		r := httptest.NewRequest(st.method, st.path, strings.NewReader(st.body))
+		for k, v := range header {
+			r.Header.Set(k, v)
+		}
+		rec := send(h, r)
+		if rec.Code != st.wantStatus {
+			t.Fatalf("got %d %s, want %d", rec.Code, rec.Body, st.wantStatus)
+		}
+		if st.method == http.MethodHead && rec.Body.Len() != 0 {
+			t.Fatalf("HEAD has a body: %s", rec.Body)
+		}
+		if st.wantCode == "" {
+			return
+		}
+		var e errorBody
+		if err := xml.Unmarshal(rec.Body.Bytes(), &e); err != nil || e.Code != st.wantCode {
+			t.Fatalf("got code %q (%v), want %q", e.Code, err, st.wantCode)
+		}
+	})
 }
 
 func withHeader(k, v string) func(*http.Request) {

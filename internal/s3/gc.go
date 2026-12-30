@@ -16,13 +16,17 @@ func addRef(tx *bolt.Tx, hash string) error {
 	return refs.Put([]byte(hash), binary.BigEndian.AppendUint64(nil, count(refs, []byte(hash))+1))
 }
 
-// store points the row at k in table to the blob tb, and releases the blob that the row had.
-// It returns true if that blob went into tableGC.
+// store moves tb into the blob store, then links the row at k in table to it.
 func (s *service) store(ctx context.Context, tx *bolt.Tx, table, k []byte, tb tempBlob, row []byte) (bool, error) {
 	if err := s.blobs.place(ctx, tb); err != nil {
 		return false, err
 	}
-	if err := addRef(tx, tb.hash); err != nil { // before release: the same bytes again queue nothing
+	return link(tx, table, k, tb.hash, row)
+}
+
+// link points the row at k in table to blob hash and releases its old blob; true means that blob went into tableGC.
+func link(tx *bolt.Tx, table, k []byte, hash string, row []byte) (bool, error) {
+	if err := addRef(tx, hash); err != nil { // before release: the same blob again queues nothing
 		return false, err
 	}
 	freed, err := release(tx, table, k)
@@ -32,8 +36,7 @@ func (s *service) store(ctx context.Context, tx *bolt.Tx, table, k []byte, tb te
 	return freed, tx.Bucket(table).Put(k, row)
 }
 
-// release counts one row less for the blob of the row at k in table (objects or parts), if that row exists.
-// At 0 the blob goes into tableGC, and release returns true.
+// release counts one row less for the blob of the row at k in table, if it exists; true means the count hit 0.
 func release(tx *bolt.Tx, table, k []byte) (bool, error) {
 	v := tx.Bucket(table).Get(k)
 	if v == nil {
@@ -53,6 +56,7 @@ func release(tx *bolt.Tx, table, k []byte) (bool, error) {
 	return true, tx.Bucket(tableGC).Put(hash, nil)
 }
 
+// count is the number of rows that use the blob hash.
 func count(refs *bolt.Bucket, hash []byte) uint64 {
 	if v := refs.Get(hash); v != nil {
 		return binary.BigEndian.Uint64(v)
@@ -60,9 +64,7 @@ func count(refs *bolt.Bucket, hash []byte) uint64 {
 	return 0
 }
 
-// collect removes the blobs in tableGC that no row uses. It runs after the commit that
-// queued them, so a failed commit cannot leave a row without its blob. The object
-// operation has already committed, so collect logs its errors and does not return them.
+// collect runs after the commit, so a failed commit cannot lose a blob; the write is done, so it only logs errors.
 func (s *service) collect(ctx context.Context) {
 	err := s.meta.update(ctx, func(tx *bolt.Tx) error {
 		queue, refs := tx.Bucket(tableGC), tx.Bucket(tableRefs)

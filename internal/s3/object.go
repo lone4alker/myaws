@@ -36,6 +36,7 @@ type objectRow struct {
 	Modified time.Time         `json:"modified"`
 }
 
+// putObject is PutObject: an early check, the body into a temp blob, then the commit checks again.
 func (s *service) putObject(w http.ResponseWriter, r *http.Request, bucket, key string) error {
 	ctx := r.Context()
 	if err := checkKey(key); err != nil {
@@ -49,8 +50,8 @@ func (s *service) putObject(w http.ResponseWriter, r *http.Request, bucket, key 
 	if err != nil {
 		return err
 	}
-	// Check the bucket before the first body read, so a rejected client sends no body.
-	if err := s.headBucket(r, bucket); err != nil {
+	// Check before the first body read, so a rejected client sends no body.
+	if err := s.meta.view(ctx, func(tx *bolt.Tx) error { return checkWrite(tx, bucket, key, r.Header) }); err != nil {
 		return err
 	}
 	tb, err := s.receive(r, wantMD5)
@@ -66,8 +67,8 @@ func (s *service) putObject(w http.ResponseWriter, r *http.Request, bucket, key 
 	}
 	var freed bool
 	err = s.meta.update(ctx, func(tx *bolt.Tx) error {
-		if !bucketExists(tx, bucket) { // a DeleteBucket can win while the body arrives
-			return errNoSuchBucket
+		if err := checkWrite(tx, bucket, key, r.Header); err != nil { // a DeleteBucket or a PUT can win while the body arrives
+			return err
 		}
 		var err error
 		freed, err = s.store(ctx, tx, tableObjects, objectKey(bucket, key), tb, v)
@@ -141,16 +142,47 @@ func (s *service) getObject(w http.ResponseWriter, r *http.Request, bucket, key 
 func (s *service) readRow(ctx context.Context, bucket, key string) (objectRow, error) {
 	var row objectRow
 	err := s.meta.view(ctx, func(tx *bolt.Tx) error {
-		if !bucketExists(tx, bucket) {
-			return errNoSuchBucket
-		}
-		v := tx.Bucket(tableObjects).Get(objectKey(bucket, key))
-		if v == nil {
-			return errNoSuchKey
-		}
-		return json.Unmarshal(v, &row)
+		var err error
+		row, err = getRow(tx, bucket, key)
+		return err
 	})
 	return row, err
+}
+
+// getRow returns the row of bucket/key, or NoSuchBucket or NoSuchKey.
+func getRow(tx *bolt.Tx, bucket, key string) (objectRow, error) {
+	var row objectRow
+	if !bucketExists(tx, bucket) {
+		return row, errNoSuchBucket
+	}
+	v := tx.Bucket(tableObjects).Get(objectKey(bucket, key))
+	if v == nil {
+		return row, errNoSuchKey
+	}
+	err := json.Unmarshal(v, &row)
+	return row, err
+}
+
+// checkWrite applies If-None-Match: * and If-Match; only the check in the commit transaction is final.
+func checkWrite(tx *bolt.Tx, bucket, key string, h http.Header) error {
+	noneMatch, match := h.Get("If-None-Match"), h.Get("If-Match")
+	if noneMatch != "" && noneMatch != "*" {
+		return errNotImplemented // a write takes only "*"
+	}
+	row, err := getRow(tx, bucket, key)
+	switch {
+	case err == errNoSuchKey && match != "":
+		return errNoSuchKey // If-Match needs an object
+	case err == errNoSuchKey:
+		return nil
+	case err != nil:
+		return err
+	case noneMatch == "*":
+		return errPreconditionFailed
+	case match != "" && match != "*" && strings.Trim(match, `"`) != row.ETag:
+		return errPreconditionFailed
+	}
+	return nil
 }
 
 // checkBody checks the body headers of a PUT before the first body read, and returns the Content-MD5.
@@ -164,8 +196,7 @@ func checkBody(r *http.Request) ([]byte, error) {
 	return contentMD5(r.Header)
 }
 
-// receive copies the body to a temp blob and checks it against Content-Length and wantMD5.
-// On success the caller removes the temp blob.
+// receive writes the body to a temp blob and checks its length and MD5; on error it leaves no blob.
 func (s *service) receive(r *http.Request, wantMD5 []byte) (tempBlob, error) {
 	tb, err := s.blobs.write(r.Context(), r.Body)
 	if errors.Is(err, io.ErrUnexpectedEOF) {

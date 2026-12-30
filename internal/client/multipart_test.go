@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -42,6 +43,12 @@ func TestUpload(t *testing.T) {
 	o, err := c.HeadObject(ctx, "photos", "big.bin")
 	if err != nil || o.ETag != etag || o.Type != "text/plain" || o.Meta["color"] != "blue" {
 		t.Fatalf("HeadObject: got %+v (%v)", o, err)
+	}
+
+	// The condition goes with the Complete; after the 412, the client aborts the upload.
+	_, err = c.Upload(ctx, "photos", "big.bin", bytes.NewReader(data), int64(len(data)), PutOptions{IfNoneMatch: true})
+	if e, ok := errors.AsType[*Error](err); !ok || e.Code != "PreconditionFailed" {
+		t.Fatalf("Upload in parts onto a key that exists: got %v, want PreconditionFailed", err)
 	}
 
 	// The body ends 11 bytes before size, so the second part fails, and the abort must free the first.

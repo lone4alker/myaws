@@ -12,6 +12,7 @@ import (
 	"strings"
 )
 
+// Client sends the S3 requests of the CLI and the TUI to one gateway.
 type Client struct {
 	endpoint string
 	hc       *http.Client

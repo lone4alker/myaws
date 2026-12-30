@@ -78,6 +78,31 @@ func newS3(cl func() *client.Client) *cobra.Command {
 		}}
 	put.Flags().StringVar(&opts.Type, "type", "", "Content-Type (default: from the file extension)")
 	put.Flags().StringToStringVar(&opts.Meta, "meta", nil, "user metadata, such as color=blue")
+	conditionFlags(put, &opts)
+
+	var copyOpts client.PutOptions
+	cp := &cobra.Command{Use: "cp SOURCE_BUCKET/KEY BUCKET/KEY", Short: "Copy an object (CopyObject); no bytes move",
+		Args: cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			srcBucket, srcKey, err := objectArg(args[0])
+			if err != nil {
+				return err
+			}
+			bucket, key, err := objectArg(args[1])
+			if err != nil {
+				return err
+			}
+			replace := cmd.Flags().Changed("type") || cmd.Flags().Changed("meta")
+			etag, err := cl().CopyObject(cmd.Context(), srcBucket, srcKey, bucket, key, replace, copyOpts)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "copied %s to %s (ETag %s)\n", client.Printable(args[0]), client.Printable(args[1]), etag)
+			return nil
+		}}
+	cp.Flags().StringVar(&copyOpts.Type, "type", "", "new Content-Type; with --type or --meta, the copy gets no metadata of the source")
+	cp.Flags().StringToStringVar(&copyOpts.Meta, "meta", nil, "new user metadata, such as color=blue")
+	conditionFlags(cp, &copyOpts)
 
 	var rng string
 	get := &cobra.Command{Use: "get BUCKET/KEY FILE", Short: `Download an object (GetObject); FILE "-" is stdout`, Args: cobra.ExactArgs(2),
@@ -126,7 +151,7 @@ func newS3(cl func() *client.Client) *cobra.Command {
 			return nil
 		}}
 
-	s3.AddCommand(mb, rb, ls, put, get, head, rm)
+	s3.AddCommand(mb, rb, ls, put, cp, get, head, rm)
 	return s3
 }
 
@@ -186,6 +211,12 @@ func download(cmd *cobra.Command, c *client.Client, bucket, key, rng, file strin
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "downloaded %s/%s to %s (%d bytes)\n", bucket, client.Printable(key), file, n)
 	return nil
+}
+
+// conditionFlags adds the conditional-write flags of a command that writes an object.
+func conditionFlags(cmd *cobra.Command, opts *client.PutOptions) {
+	cmd.Flags().BoolVar(&opts.IfNoneMatch, "if-none-match", false, "write only if the key does not exist (If-None-Match: *)")
+	cmd.Flags().StringVar(&opts.IfMatch, "if-match", "", "write only if the object has this ETag (If-Match)")
 }
 
 // objectArg splits "bucket/key"; the key keeps all later slashes.

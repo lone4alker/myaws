@@ -29,8 +29,7 @@ const (
 	maxCompleteBody = 4 << 20 // 10,000 parts as XML
 )
 
-// uploadRow is the value of a row in tableUploads: what Complete gives the object.
-// A part is a row in tableParts with an objectRow value, so release works on parts too.
+// uploadRow is what Complete gives the object; a part row holds an objectRow, so release works on parts too.
 type uploadRow struct {
 	Key     string            `json:"key"`
 	Type    string            `json:"type"`
@@ -173,6 +172,9 @@ func (s *service) completeUpload(w http.ResponseWriter, r *http.Request, bucket,
 		if u, err = getUpload(tx, bucket, key, id); err != nil {
 			return err
 		}
+		if err := checkWrite(tx, bucket, key, r.Header); err != nil { // before the copy of the parts
+			return err
+		}
 		parts, err = listedParts(tx, bucket, id, req.Parts)
 		return err
 	})
@@ -192,7 +194,7 @@ func (s *service) completeUpload(w http.ResponseWriter, r *http.Request, bucket,
 		sums.Write(b)
 		size += p.Size
 	}
-	// shortcut: Complete copies the parts into one new blob; store a list of parts in the row when large uploads get slow.
+	// shortcut: Complete copies the parts into one blob; keep a part list in the row when large uploads get slow.
 	src := &concat{ctx: ctx, blobs: s.blobs, parts: parts}
 	defer src.Close()
 	tb, err := s.blobs.write(ctx, src)
@@ -214,8 +216,11 @@ func (s *service) completeUpload(w http.ResponseWriter, r *http.Request, bucket,
 	}
 	var freed bool
 	err = s.meta.update(ctx, func(tx *bolt.Tx) error {
-		// An Abort, another Complete or an UploadPart can win during the copy.
+		// An Abort, another Complete, an UploadPart or a PUT can win during the copy.
 		if _, err := getUpload(tx, bucket, key, id); err != nil {
+			return err
+		}
+		if err := checkWrite(tx, bucket, key, r.Header); err != nil {
 			return err
 		}
 		now, err := listedParts(tx, bucket, id, req.Parts)
@@ -265,8 +270,8 @@ func (s *service) abortUpload(w http.ResponseWriter, r *http.Request, bucket, ke
 }
 
 // listParts is ListParts.
-// shortcut: one page with all parts (10,000 at most); add max-parts and part-number-marker when a client needs pages.
 func (s *service) listParts(w http.ResponseWriter, r *http.Request, bucket, key, id string) error {
+	// shortcut: one page with all 10,000 parts at most; add max-parts and part-number-marker when a client needs pages.
 	res := listPartsResult{Bucket: bucket, Key: key, UploadID: id}
 	err := s.meta.view(r.Context(), func(tx *bolt.Tx) error {
 		if _, err := getUpload(tx, bucket, key, id); err != nil {
@@ -337,8 +342,7 @@ func listedParts(tx *bolt.Tx, bucket, id string, list []completePart) ([]objectR
 	return parts, nil
 }
 
-// dropUploads deletes the uploads and parts whose keys start with prefix, and releases the part blobs.
-// The prefix is uploadKey for one upload, or "bucket/" for all uploads of a bucket.
+// dropUploads deletes the uploads and parts under prefix (uploadKey, or "bucket/" for all) and releases their blobs.
 func dropUploads(tx *bolt.Tx, prefix []byte) (bool, error) {
 	freed := false
 	for _, k := range keysWithPrefix(tx.Bucket(tableParts), prefix) {

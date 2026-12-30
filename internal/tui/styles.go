@@ -10,9 +10,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-// The palette: text in white #DEDEDE, borders and the selection bar in gray #4D4D4D,
-// and one accent, #F2572B, for the active pane, the selection mark and the keys.
-// Secondary text is #959595, halfway between the two grays. The terminal background stays.
+// The palette: white text, gray borders and bar, one accent for the active pane and keys; the background stays.
 var (
 	accent = lipgloss.Color("#F2572B")
 	white  = lipgloss.Color("#DEDEDE")
@@ -37,8 +35,7 @@ const (
 	paneTop             = 4 // the two borders, the title and the blank line under it
 )
 
-// pane draws a w×h box with rounded borders: a bold title with commands on its right,
-// a blank line, then lines. The active pane has its border and title in the accent.
+// pane draws a w×h box: the title with commands on its right, a blank line, then lines; the accent marks it active.
 func pane(title, commands string, lines []string, w, h int, active bool) string {
 	inner := max(w-paneChrome, 0)
 	border, head := gray, boldStyle
@@ -61,8 +58,7 @@ func pane(title, commands string, lines []string, w, h int, active bool) string 
 		Padding(0, 1).Width(max(w-2, 0)).Height(max(h-2, 0)).Render(strings.Join(body, "\n"))
 }
 
-// row is one list line of width w: a marker, the text, then meta on the right.
-// The selected row of the active pane is a gray bar with an accent mark.
+// row is one list line w cells wide: a marker, the text, then meta on the right; a selected row gets the gray bar.
 func row(text, meta string, w int, selected, active bool) string {
 	text, rest := cells(text, meta, w)
 	switch {
@@ -95,6 +91,12 @@ func field(name, value string) string {
 // longField is a field whose value can be long with no spaces, such as a key: it breaks at w cells.
 func longField(name, value string, w int) []string {
 	return strings.Split(ansi.Hardwrap(field(name, value), max(w, 1), true), "\n")
+}
+
+// bar is a progress bar w cells wide: done of total in the accent, the rest in gray.
+func bar(done, total int64, w int) string {
+	n := int(int64(w) * min(done, total) / max(total, 1))
+	return accentStyle.Render(strings.Repeat("━", n)) + lipgloss.NewStyle().Foreground(gray).Render(strings.Repeat("━", w-n))
 }
 
 // para is s wrapped to w cells, each line in style st.

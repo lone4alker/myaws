@@ -24,20 +24,19 @@ var (
 // objectKey is the row key in tableObjects; a bucket name has no "/", so the split is unique.
 func objectKey(bucket, key string) []byte { return []byte(bucket + "/" + key) }
 
-// uploadKey is the row key in tableUploads. It ends in "/", so it is the prefix of
-// the keys of its parts, and an ID that starts another ID does not match it.
+// uploadKey ends in "/": it is the prefix of the part keys, and the ID "ab" cannot match the parts of "abc".
 func uploadKey(bucket, id string) []byte { return []byte(bucket + "/" + id + "/") }
 
 // partKey pads the part number, so the parts of an upload sort by number.
 func partKey(bucket, id string, n int) []byte { return fmt.Appendf(uploadKey(bucket, id), "%05d", n) }
 
-// meta is the index. It opens bbolt for one transaction only, so the s3d
-// processes of concurrent requests take turns on its file lock.
+// meta opens bbolt for one transaction at a time, so concurrent s3d processes take turns on its file lock.
 type meta struct {
 	path    string
 	timeout time.Duration
 }
 
+// update creates the tables in the same transaction, so fn always finds them.
 func (m meta) update(ctx context.Context, fn func(*bolt.Tx) error) error {
 	return m.open(ctx, func(db *bolt.DB) error {
 		return db.Update(func(tx *bolt.Tx) error {
@@ -55,6 +54,7 @@ func (m meta) view(ctx context.Context, fn func(*bolt.Tx) error) error {
 	return m.open(ctx, func(db *bolt.DB) error { return db.View(fn) })
 }
 
+// open turns a lock wait past timeout into SlowDown, so the client tries again.
 func (m meta) open(ctx context.Context, fn func(*bolt.DB) error) error {
 	if err := ctx.Err(); err != nil {
 		return err

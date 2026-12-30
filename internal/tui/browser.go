@@ -34,8 +34,7 @@ const (
 	bad
 )
 
-// browser is the s3 pane: the buckets, or the folders and objects of one folder.
-// It also gives the details of the selected row and the status line.
+// browser is the s3 pane: the buckets or one folder of a bucket, with the Details pane and the status line.
 type browser struct {
 	ctx        context.Context
 	c          *client.Client
@@ -127,12 +126,16 @@ func (b browser) Update(msg tea.Msg) (browser, tea.Cmd) {
 			b.setStatus(info, "creating bucket "+client.Printable(msg.bucket)+"…")
 			return b, createBucketCmd(b.ctx, b.c, msg.bucket)
 		}
+		if msg.kind == copyDialog {
+			b.setStatus(info, "copying to "+client.Printable(msg.bucket+"/"+msg.key)+"…")
+			return b, copyCmd(b.ctx, b.c, msg)
+		}
 		b.setStatus(info, "uploading "+client.Printable(msg.bucket+"/"+msg.key)+"…")
-		return b, putCmd(b.ctx, b.c, msg.bucket, msg.key, msg.file)
+		return b, putCmd(b.ctx, b.c, msg)
 	case errMsg:
 		b.loading = false
 		if !errors.Is(msg.err, client.ErrUnreachable) {
-			b.setStatus(bad, "✗ "+client.Printable(msg.err.Error()))
+			b.setStatus(bad, "✗ "+brief(msg.err))
 			break
 		}
 		b.offline = true

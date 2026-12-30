@@ -49,6 +49,9 @@ func (s *service) serve(w http.ResponseWriter, r *http.Request) error {
 		id := q.Get("uploadId")
 		switch r.Method {
 		case http.MethodPut:
+			if r.Header.Get(copySource) != "" {
+				return errNotImplemented // UploadPartCopy; else the empty body becomes the part
+			}
 			return s.uploadPart(w, r, bucket, key, id, q.Get("partNumber"))
 		case http.MethodPost:
 			return s.completeUpload(w, r, bucket, key, id)
@@ -77,6 +80,9 @@ func (s *service) serve(w http.ResponseWriter, r *http.Request) error {
 	default:
 		switch r.Method {
 		case http.MethodPut:
+			if r.Header.Get(copySource) != "" {
+				return s.copyObject(w, r, bucket, key)
+			}
 			return s.putObject(w, r, bucket, key)
 		case http.MethodGet, http.MethodHead:
 			return s.getObject(w, r, bucket, key)

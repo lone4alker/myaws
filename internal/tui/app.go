@@ -146,9 +146,11 @@ func (a app) key(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case a.dialog.busy && key.Matches(msg, a.keys.Upload, a.keys.NewBucket):
 		a.asking = true // its request still runs: show that dialog again, not a new one
+	case key.Matches(msg, a.keys.Upload) && a.browser.bucket == "":
+		a.browser.setStatus(info, "open a bucket to upload a file into it") // an object lives in a bucket
 	case key.Matches(msg, a.keys.Upload):
-		a.opened, a.focus = true, onList
-		a.asking, a.dialog = true, newUploadDialog(a.browser.dest(), a.browser.dir, a.keys, a.dialogWidth())
+		a.focus = onList
+		a.asking, a.dialog = true, newUploadDialog(a.browser.bucket+"/"+a.browser.prefix, a.browser.dir, a.keys, a.dialogWidth())
 	case key.Matches(msg, a.keys.NewBucket):
 		a.opened, a.focus = true, onList
 		a.asking, a.dialog = true, newBucketDialog(a.keys, a.dialogWidth())
@@ -233,7 +235,7 @@ func (a app) commands() string {
 	case !a.opened || a.picking:
 		return ""
 	case a.browser.bucket == "":
-		return hint("u", "upload", "n", "new bucket", "x", "delete")
+		return hint("n", "new bucket", "x", "delete")
 	}
 	return hint("u", "upload", "d", "download", "x", "delete")
 }

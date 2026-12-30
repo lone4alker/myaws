@@ -52,7 +52,7 @@ func newS3(cl func() *client.Client) *cobra.Command {
 	ls.Flags().IntVar(&in.MaxKeys, "page-size", 0, "keys in each request (1000 at most); ls reads all pages")
 
 	var opts client.PutOptions
-	put := &cobra.Command{Use: "put FILE BUCKET/KEY", Short: "Upload a file (PutObject)", Args: cobra.ExactArgs(2),
+	put := &cobra.Command{Use: "put FILE BUCKET/KEY", Short: "Upload a file (PutObject, or a multipart upload above 8 MiB)", Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			bucket, key, err := objectArg(args[1])
 			if err != nil {
@@ -69,7 +69,7 @@ func newS3(cl func() *client.Client) *cobra.Command {
 			}
 			o := opts
 			o.Type = cmp.Or(o.Type, mime.TypeByExtension(filepath.Ext(args[0])))
-			etag, err := cl().PutObject(cmd.Context(), bucket, key, f, fi.Size(), o)
+			etag, err := cl().Upload(cmd.Context(), bucket, key, f, fi.Size(), o)
 			if err != nil {
 				return err
 			}

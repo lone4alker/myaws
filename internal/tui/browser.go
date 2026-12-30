@@ -238,17 +238,6 @@ func (b browser) selected() (entry, bool) {
 	return b.entries[b.cur.i], true
 }
 
-// dest is where an upload goes at first: the open folder, or the selected bucket.
-func (b browser) dest() string {
-	if b.bucket != "" {
-		return b.bucket + "/" + b.prefix
-	}
-	if e, ok := b.selected(); ok {
-		return e.key + "/"
-	}
-	return ""
-}
-
 func (b browser) title() string {
 	if b.bucket == "" {
 		return "s3 · buckets"

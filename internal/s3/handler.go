@@ -37,13 +37,28 @@ func New(dir string, log *slog.Logger) http.Handler {
 
 func (s *service) serve(w http.ResponseWriter, r *http.Request) error {
 	bucket, key, err := splitPath(r.URL.EscapedPath())
+	q := r.URL.Query()
 	switch {
 	case err != nil:
 		return errInvalidURI
-	case bucket != "" && key == "" && r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2":
+	case bucket != "" && key == "" && r.Method == http.MethodGet && q.Get("list-type") == "2":
 		return s.listObjects(w, r, bucket)
+	case key != "" && r.Method == http.MethodPost && q.Has("uploads"):
+		return s.createUpload(w, r, bucket, key)
+	case key != "" && q.Has("uploadId"):
+		id := q.Get("uploadId")
+		switch r.Method {
+		case http.MethodPut:
+			return s.uploadPart(w, r, bucket, key, id, q.Get("partNumber"))
+		case http.MethodPost:
+			return s.completeUpload(w, r, bucket, key, id)
+		case http.MethodDelete:
+			return s.abortUpload(w, r, bucket, key, id)
+		case http.MethodGet:
+			return s.listParts(w, r, bucket, key, id)
+		}
 	case r.URL.RawQuery != "":
-		return errNotImplemented // no subresource exists yet, so "PUT /b?acl" cannot create a bucket
+		return errNotImplemented // other subresources do not exist, so "PUT /b?acl" cannot create a bucket
 	case bucket == "":
 		if r.Method == http.MethodGet {
 			return s.listBuckets(w, r)

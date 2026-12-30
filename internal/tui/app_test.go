@@ -377,14 +377,19 @@ func TestActions(t *testing.T) {
 	m, _ := newTestApp(t)
 	wantView(t, m, "enter open", "r refresh", "? keys", "q quit")
 	m = press(t, m, "enter")
-	wantView(t, m, "u upload · n new bucket · x delete", "⌫ back")
+	wantView(t, m, "n new bucket · x delete", "⌫ back")
+	m = press(t, m, "u") // the bucket list: no bucket is open to upload into
+	if title := strings.Split(m.View(), "\n")[1]; m.(app).asking || strings.Contains(title, "u upload") {
+		t.Fatalf("upload is offered outside a bucket: dialog %v, title %q", m.(app).asking, title)
+	}
+	wantView(t, m, "open a bucket to upload a file into it")
 	m = press(t, m, "down", "enter")
 	if title := strings.Split(m.View(), "\n")[1]; !strings.Contains(title, "s3 · photos/") ||
 		!strings.Contains(title, "u upload · d download · x delete") {
 		t.Fatalf("the list title has no commands: %q", title)
 	}
 
-	m = press(t, m, "tab", "u") // the keys work from the Services pane too
+	m = press(t, m, "tab", "u") // u works from the Services pane while a bucket is open
 	if a := m.(app); !a.asking || a.dialog.kind != uploadDialog || a.focus != onList {
 		t.Fatal("u on the Services pane did not open the upload dialog")
 	}
@@ -395,8 +400,6 @@ func TestActions(t *testing.T) {
 	}
 }
 
-// TestLayout checks that the view fills the window exactly, with and without the dialog,
-// and that a narrow window has no details pane.
 func TestListColumns(t *testing.T) {
 	m, _ := newTestApp(t)
 	m = press(t, m, "enter")
@@ -423,6 +426,8 @@ func TestRow(t *testing.T) {
 	}
 }
 
+// TestLayout checks that the view fills the window exactly, with and without the dialog,
+// and that a narrow window has no details pane.
 func TestLayout(t *testing.T) {
 	m, _ := newTestApp(t)
 	m = press(t, m, "enter")
@@ -440,7 +445,7 @@ func TestLayout(t *testing.T) {
 	wantView(t, m, "Make the terminal larger")
 
 	m, _ = m.Update(sizes[0])
-	m = press(t, m, "u")
+	m = press(t, m, "n")
 	check(m, sizes[0])
 	m = press(t, m, "esc")
 

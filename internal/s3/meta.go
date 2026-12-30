@@ -16,11 +16,20 @@ var (
 	tableObjects = []byte("objects")
 	tableRefs    = []byte("refs") // blob hash → count of rows that use it
 	tableGC      = []byte("gc")   // blob hashes at count 0, waiting for collect
-	tables       = [][]byte{tableBuckets, tableObjects, tableRefs, tableGC}
+	tableUploads = []byte("uploads")
+	tableParts   = []byte("parts")
+	tables       = [][]byte{tableBuckets, tableObjects, tableRefs, tableGC, tableUploads, tableParts}
 )
 
 // objectKey is the row key in tableObjects; a bucket name has no "/", so the split is unique.
 func objectKey(bucket, key string) []byte { return []byte(bucket + "/" + key) }
+
+// uploadKey is the row key in tableUploads. It ends in "/", so it is the prefix of
+// the keys of its parts, and an ID that starts another ID does not match it.
+func uploadKey(bucket, id string) []byte { return []byte(bucket + "/" + id + "/") }
+
+// partKey pads the part number, so the parts of an upload sort by number.
+func partKey(bucket, id string, n int) []byte { return fmt.Appendf(uploadKey(bucket, id), "%05d", n) }
 
 // meta is the index. It opens bbolt for one transaction only, so the s3d
 // processes of concurrent requests take turns on its file lock.

@@ -155,7 +155,7 @@ func putCmd(ctx context.Context, c *client.Client, bucket, key, file string) tea
 			return errMsg{fmt.Errorf("%s is a folder: upload one file at a time", client.Printable(file))}
 		}
 		opts := client.PutOptions{Type: mime.TypeByExtension(filepath.Ext(file))}
-		if _, err := c.PutObject(ctx, bucket, key, f, fi.Size(), opts); err != nil {
+		if _, err := c.Upload(ctx, bucket, key, f, fi.Size(), opts); err != nil {
 			return errMsg{err}
 		}
 		return doneMsg{fmt.Sprintf("uploaded %s (%s)", client.Printable(bucket+"/"+key), humanSize(fi.Size())), true, key}

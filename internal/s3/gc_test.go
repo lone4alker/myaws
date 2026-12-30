@@ -17,8 +17,8 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-// checkRefs checks that each count equals its rows, each row has its blob on disk,
-// each blob has a count, and nothing waits in tableGC or tmp/.
+// checkRefs checks that each count equals its rows (objects and parts), each row has its
+// blob on disk, each blob has a count, and nothing waits in tableGC or tmp/.
 func checkRefs(t *testing.T, dir string) {
 	t.Helper()
 	rows, refs := map[string]uint64{}, map[string]uint64{}
@@ -32,12 +32,17 @@ func checkRefs(t *testing.T, dir string) {
 		}); err != nil {
 			return err
 		}
-		return tx.Bucket(tableObjects).ForEach(func(_, v []byte) error {
-			var row objectRow
-			err := json.Unmarshal(v, &row)
-			rows[row.Blob]++
-			return err
-		})
+		for _, table := range [][]byte{tableObjects, tableParts} {
+			if err := tx.Bucket(table).ForEach(func(_, v []byte) error {
+				var row objectRow
+				err := json.Unmarshal(v, &row)
+				rows[row.Blob]++
+				return err
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		t.Fatal(err)

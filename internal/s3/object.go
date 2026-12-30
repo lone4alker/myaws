@@ -41,13 +41,7 @@ func (s *service) putObject(w http.ResponseWriter, r *http.Request, bucket, key 
 	if err := checkKey(key); err != nil {
 		return err
 	}
-	switch {
-	case r.ContentLength < 0:
-		return errMissingContentLength
-	case r.ContentLength > maxObjectSize:
-		return errEntityTooLarge
-	}
-	wantMD5, err := contentMD5(r.Header)
+	wantMD5, err := checkBody(r)
 	if err != nil {
 		return err
 	}
@@ -59,20 +53,11 @@ func (s *service) putObject(w http.ResponseWriter, r *http.Request, bucket, key 
 	if err := s.headBucket(r, bucket); err != nil {
 		return err
 	}
-	tb, err := s.blobs.write(ctx, r.Body)
-	if errors.Is(err, io.ErrUnexpectedEOF) {
-		return errIncompleteBody
-	}
+	tb, err := s.receive(r, wantMD5)
 	if err != nil {
 		return err
 	}
 	defer tb.remove() // no-op once place has moved it
-	switch {
-	case tb.size != r.ContentLength:
-		return errIncompleteBody
-	case wantMD5 != nil && !bytes.Equal(wantMD5, tb.md5):
-		return errBadDigest
-	}
 	row := objectRow{Blob: tb.hash, Size: tb.size, ETag: hex.EncodeToString(tb.md5),
 		Type: cmp.Or(r.Header.Get("Content-Type"), defaultType), Meta: meta, Modified: time.Now().UTC()}
 	v, err := json.Marshal(row)
@@ -84,18 +69,9 @@ func (s *service) putObject(w http.ResponseWriter, r *http.Request, bucket, key 
 		if !bucketExists(tx, bucket) { // a DeleteBucket can win while the body arrives
 			return errNoSuchBucket
 		}
-		if err := s.blobs.place(ctx, tb); err != nil {
-			return err
-		}
-		if err := addRef(tx, tb.hash); err != nil { // before release: an overwrite with the same bytes queues nothing
-			return err
-		}
-		k := objectKey(bucket, key)
 		var err error
-		if freed, err = release(tx, k); err != nil {
-			return err
-		}
-		return tx.Bucket(tableObjects).Put(k, v)
+		freed, err = s.store(ctx, tx, tableObjects, objectKey(bucket, key), tb, v)
+		return err
 	})
 	if err != nil {
 		return err
@@ -116,7 +92,7 @@ func (s *service) deleteObject(w http.ResponseWriter, r *http.Request, bucket, k
 		}
 		k := objectKey(bucket, key)
 		var err error
-		if freed, err = release(tx, k); err != nil {
+		if freed, err = release(tx, tableObjects, k); err != nil {
 			return err
 		}
 		return tx.Bucket(tableObjects).Delete(k)
@@ -175,6 +151,40 @@ func (s *service) readRow(ctx context.Context, bucket, key string) (objectRow, e
 		return json.Unmarshal(v, &row)
 	})
 	return row, err
+}
+
+// checkBody checks the body headers of a PUT before the first body read, and returns the Content-MD5.
+func checkBody(r *http.Request) ([]byte, error) {
+	switch {
+	case r.ContentLength < 0:
+		return nil, errMissingContentLength
+	case r.ContentLength > maxObjectSize:
+		return nil, errEntityTooLarge
+	}
+	return contentMD5(r.Header)
+}
+
+// receive copies the body to a temp blob and checks it against Content-Length and wantMD5.
+// On success the caller removes the temp blob.
+func (s *service) receive(r *http.Request, wantMD5 []byte) (tempBlob, error) {
+	tb, err := s.blobs.write(r.Context(), r.Body)
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return tempBlob{}, errIncompleteBody
+	}
+	if err != nil {
+		return tempBlob{}, err
+	}
+	switch {
+	case tb.size != r.ContentLength:
+		err = errIncompleteBody
+	case wantMD5 != nil && !bytes.Equal(wantMD5, tb.md5):
+		err = errBadDigest
+	}
+	if err != nil {
+		tb.remove()
+		return tempBlob{}, err
+	}
+	return tb, nil
 }
 
 // contentMD5 decodes the base64 Content-MD5 header; nil means no header.

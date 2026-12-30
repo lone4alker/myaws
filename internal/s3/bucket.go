@@ -70,7 +70,9 @@ func (s *service) headBucket(r *http.Request, name string) error {
 	})
 }
 
+// deleteBucket also drops the uploads in progress: no ListMultipartUploads exists to find them later.
 func (s *service) deleteBucket(w http.ResponseWriter, r *http.Request, name string) error {
+	var freed bool
 	err := s.meta.update(r.Context(), func(tx *bolt.Tx) error {
 		if !bucketExists(tx, name) {
 			return errNoSuchBucket
@@ -78,10 +80,17 @@ func (s *service) deleteBucket(w http.ResponseWriter, r *http.Request, name stri
 		if !bucketEmpty(tx, name) {
 			return errBucketNotEmpty
 		}
+		var err error
+		if freed, err = dropUploads(tx, objectKey(name, "")); err != nil {
+			return err
+		}
 		return tx.Bucket(tableBuckets).Delete([]byte(name))
 	})
 	if err != nil {
 		return err
+	}
+	if freed {
+		s.collect(r.Context())
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil

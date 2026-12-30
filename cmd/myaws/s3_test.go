@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"myaws/internal/client"
 	"myaws/internal/s3"
 )
 
@@ -17,7 +18,9 @@ func TestS3Commands(t *testing.T) {
 	defer srv.Close()
 	dir := t.TempDir()
 	cat, empty, out := filepath.Join(dir, "cat.txt"), filepath.Join(dir, "empty"), filepath.Join(dir, "out.txt")
-	for p, data := range map[string]string{cat: "hello world", empty: ""} {
+	big, bigOut := filepath.Join(dir, "big.bin"), filepath.Join(dir, "big.out")
+	bigData := strings.Repeat("0123456789abcdef", client.PartSize/16) + "x" // one byte more than a part
+	for p, data := range map[string]string{cat: "hello world", empty: "", big: bigData} {
 		if err := os.WriteFile(p, []byte(data), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -32,6 +35,8 @@ func TestS3Commands(t *testing.T) {
 		{"head photos", []string{"bucket photos exists"}, false},
 		{"put " + cat + " photos/2024/cat.txt --meta color=blue", []string{"11 bytes", `"5eb63bbbe01eeed093cb22bb8f5acdc3"`}, false},
 		{"put " + empty + " photos/empty", []string{"0 bytes"}, false},
+		{"put " + big + " photos/big.bin", []string{"8388609 bytes", `-2"`}, false},
+		{"get photos/big.bin " + bigOut, []string{"(8388609 bytes)"}, false},
 		{"put " + cat + " photos/2024/trip/b.txt", nil, false},
 		{"put " + cat + " photos/rtl\u202eb", nil, false},
 		{"ls photos", []string{"11  2024/cat.txt\n", "0  empty\n", `"rtl\u202eb"`}, false},
@@ -65,6 +70,9 @@ func TestS3Commands(t *testing.T) {
 	}
 	if got, err := os.ReadFile(out); err != nil || string(got) != "hello world" {
 		t.Fatalf("downloaded file: got %q (%v)", got, err)
+	}
+	if got, err := os.ReadFile(bigOut); err != nil || string(got) != bigData {
+		t.Fatalf("downloaded big file: got %d bytes (%v), want %d", len(got), err, len(bigData))
 	}
 	if _, err := os.Stat(out + ".missing"); !os.IsNotExist(err) {
 		t.Fatalf("a failed get left a file: %v", err)

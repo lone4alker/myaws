@@ -16,10 +16,26 @@ func addRef(tx *bolt.Tx, hash string) error {
 	return refs.Put([]byte(hash), binary.BigEndian.AppendUint64(nil, count(refs, []byte(hash))+1))
 }
 
-// release counts one row less for the blob of the row at k, if that row exists.
+// store points the row at k in table to the blob tb, and releases the blob that the row had.
+// It returns true if that blob went into tableGC.
+func (s *service) store(ctx context.Context, tx *bolt.Tx, table, k []byte, tb tempBlob, row []byte) (bool, error) {
+	if err := s.blobs.place(ctx, tb); err != nil {
+		return false, err
+	}
+	if err := addRef(tx, tb.hash); err != nil { // before release: the same bytes again queue nothing
+		return false, err
+	}
+	freed, err := release(tx, table, k)
+	if err != nil {
+		return false, err
+	}
+	return freed, tx.Bucket(table).Put(k, row)
+}
+
+// release counts one row less for the blob of the row at k in table (objects or parts), if that row exists.
 // At 0 the blob goes into tableGC, and release returns true.
-func release(tx *bolt.Tx, k []byte) (bool, error) {
-	v := tx.Bucket(tableObjects).Get(k)
+func release(tx *bolt.Tx, table, k []byte) (bool, error) {
+	v := tx.Bucket(table).Get(k)
 	if v == nil {
 		return false, nil
 	}

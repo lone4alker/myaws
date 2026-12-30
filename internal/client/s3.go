@@ -36,6 +36,15 @@ type PutOptions struct {
 	Meta map[string]string // sent as x-amz-meta-<name>
 }
 
+func (o PutOptions) set(h http.Header) {
+	if o.Type != "" {
+		h.Set("Content-Type", o.Type)
+	}
+	for name, v := range o.Meta {
+		h.Set(metaPrefix+name, v)
+	}
+}
+
 type ListInput struct {
 	Prefix, Delimiter, StartAfter string
 	Token                         string // NextToken of the page before
@@ -73,17 +82,12 @@ func (c *Client) PutObject(ctx context.Context, bucket, key string, body io.Read
 	if size == 0 {
 		body = http.NoBody // else a 0 length goes as chunked, and s3d needs a Content-Length
 	}
-	req, err := c.objectRequest(ctx, http.MethodPut, bucket, key, body)
+	req, err := c.objectRequest(ctx, http.MethodPut, bucket, key, nil, body)
 	if err != nil {
 		return "", err
 	}
 	req.ContentLength = size
-	if opts.Type != "" {
-		req.Header.Set("Content-Type", opts.Type)
-	}
-	for name, v := range opts.Meta {
-		req.Header.Set(metaPrefix+name, v)
-	}
+	opts.set(req.Header)
 	resp, err := c.do(req)
 	if err != nil {
 		return "", err
@@ -94,7 +98,7 @@ func (c *Client) PutObject(ctx context.Context, bucket, key string, body io.Read
 
 // GetObject returns the bytes of the object. rng is a Range header such as "bytes=0-99", or "".
 func (c *Client) GetObject(ctx context.Context, bucket, key, rng string) (io.ReadCloser, error) {
-	req, err := c.objectRequest(ctx, http.MethodGet, bucket, key, nil)
+	req, err := c.objectRequest(ctx, http.MethodGet, bucket, key, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -109,7 +113,7 @@ func (c *Client) GetObject(ctx context.Context, bucket, key, rng string) (io.Rea
 }
 
 func (c *Client) HeadObject(ctx context.Context, bucket, key string) (Object, error) {
-	req, err := c.objectRequest(ctx, http.MethodHead, bucket, key, nil)
+	req, err := c.objectRequest(ctx, http.MethodHead, bucket, key, nil, nil)
 	if err != nil {
 		return Object{}, err
 	}
@@ -131,7 +135,7 @@ func (c *Client) HeadObject(ctx context.Context, bucket, key string) (Object, er
 
 // DeleteObject succeeds also for a key that does not exist, as in S3.
 func (c *Client) DeleteObject(ctx context.Context, bucket, key string) error {
-	return c.send(c.objectRequest(ctx, http.MethodDelete, bucket, key, nil))
+	return c.send(c.objectRequest(ctx, http.MethodDelete, bucket, key, nil, nil))
 }
 
 // ListObjects returns one page of ListObjectsV2.
@@ -164,11 +168,11 @@ func (c *Client) request(ctx context.Context, method, bucket, key string, q url.
 }
 
 // objectRequest refuses an empty key: "DELETE /bucket/" would delete the bucket.
-func (c *Client) objectRequest(ctx context.Context, method, bucket, key string, body io.Reader) (*http.Request, error) {
+func (c *Client) objectRequest(ctx context.Context, method, bucket, key string, q url.Values, body io.Reader) (*http.Request, error) {
 	if key == "" {
 		return nil, errNoKey
 	}
-	return c.request(ctx, method, bucket, key, nil, body)
+	return c.request(ctx, method, bucket, key, q, body)
 }
 
 // send sends a request whose reply has no data that the caller needs.
@@ -185,6 +189,11 @@ func (c *Client) send(req *http.Request, err error) error {
 
 func (c *Client) getXML(ctx context.Context, bucket string, q url.Values, v any) error {
 	req, err := c.request(ctx, http.MethodGet, bucket, "", q, nil)
+	return c.sendXML(req, err, v)
+}
+
+// sendXML sends a request and decodes its XML reply into v.
+func (c *Client) sendXML(req *http.Request, err error, v any) error {
 	if err != nil {
 		return err
 	}

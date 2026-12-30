@@ -13,7 +13,7 @@ import (
 // hints are short TUI texts for the wire errors that a TUI action can get.
 var hints = map[string]string{
 	"BucketAlreadyOwnedByYou": "the bucket exists",
-	"BucketNotEmpty":          "the bucket is not empty: delete its objects first",
+	"BucketNotEmpty":          "the bucket still has objects or old versions",
 	"EntityTooLarge":          "the file is too large",
 	"InvalidBucketName":       "use 3 to 63 lowercase letters, digits, dots and hyphens",
 	"InvalidRequest":          "to copy an object onto itself, change its type or metadata",
@@ -21,6 +21,8 @@ var hints = map[string]string{
 	"MetadataTooLarge":        "the metadata is too large",
 	"NoSuchBucket":            "the bucket does not exist",
 	"NoSuchKey":               "the object does not exist",
+	"NoSuchVersion":           "the version does not exist",
+	"NotImplemented":          "s3d is older than the TUI: restart the gateway", // the TUI sends only requests that its own s3d serves
 	"PreconditionFailed":      "the object changed: try again",
 }
 
@@ -31,6 +33,14 @@ func brief(err error) string {
 		return client.Printable(err.Error())
 	}
 	return cmp.Or(hints[e.Code], e.Code, http.StatusText(e.Status))
+}
+
+// versionNote names the new version of a write; a bucket that never had versioning gives none.
+func versionNote(id string) string {
+	if id == "" {
+		return ""
+	}
+	return " · version " + client.Printable(id)
 }
 
 func humanSize(n int64) string {

@@ -39,17 +39,18 @@ func run() error {
 	}
 	defer os.RemoveAll(dir)
 
+	builds := gateway.NewBuilds(dir, log)
 	serveErr := make(chan error, len(services))
 	var servers []*http.Server
 	for name, addr := range services {
-		if err := gateway.Build(ctx, dir, name); err != nil {
+		if err := builds.Build(ctx, name); err != nil { // at startup, so code that does not compile stops the gateway now
 			return err
 		}
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
 			return fmt.Errorf("listening on %s for %s: %w", addr, name, err)
 		}
-		srv := &http.Server{Handler: gateway.New(name, gateway.Exec(dir), log), ReadHeaderTimeout: 10 * time.Second}
+		srv := &http.Server{Handler: gateway.New(name, builds.Start, log), ReadHeaderTimeout: 10 * time.Second}
 		servers = append(servers, srv)
 		go func() { serveErr <- srv.Serve(ln) }()
 		log.Info("gateway listening", "service", name, "addr", ln.Addr())

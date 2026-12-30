@@ -31,11 +31,13 @@ func checkRefs(t *testing.T, dir string) {
 		}); err != nil {
 			return err
 		}
-		for _, table := range [][]byte{tableObjects, tableParts} {
+		for _, table := range [][]byte{tableObjects, tableParts, tableVersions} {
 			if err := tx.Bucket(table).ForEach(func(_, v []byte) error {
 				var row objectRow
 				err := json.Unmarshal(v, &row)
-				rows[row.Blob]++
+				if !row.Marker { // a delete marker has no blob
+					rows[row.Blob]++
+				}
 				return err
 			}); err != nil {
 				return err
@@ -91,25 +93,40 @@ func TestRefCounts(t *testing.T) {
 	}
 }
 
-// FuzzRefCounts runs one random step per byte: 0x80 is DELETE, else PUT; 0x0c picks the body and 0x03 the key.
+// FuzzRefCounts runs one random step per byte. The top 2 bits pick it: 00 PUT, 10 DELETE, 01 DELETE of a version,
+// 11 versioning on (bit 0x01) or suspended. 0x03 picks the key, 0x0c the body, and 0x3c the version.
 func FuzzRefCounts(f *testing.F) {
-	f.Add([]byte{0x00, 0x01, 0x80, 0x81}) // same bytes under two keys, then delete both
-	f.Add([]byte{0x00, 0x04, 0x00, 0x80}) // overwrite with new bytes, then with the old ones
-	f.Add([]byte{0x80, 0x00, 0x00, 0x05}) // delete a missing key, put one key twice
+	f.Add([]byte{0x00, 0x01, 0x80, 0x81})                         // same bytes under two keys, then delete both
+	f.Add([]byte{0x00, 0x04, 0x00, 0x80})                         // overwrite with new bytes, then with the old ones
+	f.Add([]byte{0x80, 0x00, 0x00, 0x05})                         // delete a missing key, put one key twice
+	f.Add([]byte{0x00, 0xc1, 0x04, 0x80, 0x48, 0x40, 0x4c})       // versions and a marker, then delete them by ID
+	f.Add([]byte{0xc1, 0x00, 0x04, 0xc0, 0x08, 0x80, 0x00, 0x40}) // suspended writes replace the null version
 	f.Fuzz(func(t *testing.T, ops []byte) {
 		h, dir := newBucket(t)
 		for _, op := range ops[:min(len(ops), 32)] {
 			path := fmt.Sprintf("/photos/k%d", op&0x03)
-			var code int
-			if op&0x80 != 0 {
-				code = do(h, http.MethodDelete, path).Code
-			} else {
-				code = put(h, path, fmt.Sprintf("body %d", op&0x0c)).Code
+			var rec *httptest.ResponseRecorder
+			switch op & 0xc0 {
+			case 0x00:
+				rec = put(h, path, fmt.Sprintf("body %d", op&0x0c))
+			case 0x80:
+				rec = do(h, http.MethodDelete, path)
+			case 0x40:
+				id := nullVersion
+				if n := uint64(op>>2) & 0x0f; n != 0 {
+					id = formatVersion(n)
+				}
+				rec = do(h, http.MethodDelete, path+"?versionId="+id)
+			default:
+				rec = send(h, httptest.NewRequest(http.MethodPut, "/photos?versioning", strings.NewReader(
+					"<VersioningConfiguration><Status>"+map[bool]string{true: "Enabled", false: "Suspended"}[op&0x01 != 0]+
+						"</Status></VersioningConfiguration>")))
 			}
-			if code >= 300 {
-				t.Fatalf("op %#x: got %d", op, code)
+			if rec.Code >= 300 {
+				t.Fatalf("op %#x: got %d %s", op, rec.Code, rec.Body)
 			}
 			checkRefs(t, dir)
+			checkLatest(t, dir)
 		}
 	})
 }

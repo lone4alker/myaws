@@ -2,22 +2,27 @@ package gateway
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestStartsServiceOnDemand(t *testing.T) {
-	dir := t.TempDir()
-	if err := Build(t.Context(), dir, "s3"); err != nil {
+	builds := NewBuilds(t.TempDir(), slog.New(slog.DiscardHandler))
+	if err := builds.Build(t.Context(), "s3"); err != nil {
 		t.Fatal(err)
 	}
-	t.Chdir(t.TempDir()) // s3d keeps its data in the working directory
-	var addr string      // where Exec started the service of the last request
+	t.Chdir(t.TempDir()) // s3d keeps its data in the working directory; its source does not change, so no build runs here
+	var addr string      // where Start started the service of the last request
 	start := func(ctx context.Context, name string) (string, func(), error) {
-		a, stop, err := Exec(dir)(ctx, name)
+		a, stop, err := builds.Start(ctx, name)
 		addr = a
 		return a, stop, err
 	}
@@ -46,5 +51,85 @@ func TestStartsServiceOnDemand(t *testing.T) {
 				t.Fatalf("%sd still listens on %s after the response", tt.service, addr)
 			}
 		})
+	}
+}
+
+// TestBuildsAgain runs a service of a temp module: after an edit, the next request reaches the new code.
+func TestBuildsAgain(t *testing.T) {
+	mod := t.TempDir()
+	main := filepath.Join(mod, "cmd", "echod", "main.go")
+	write := func(body string, mtime time.Time) {
+		t.Helper()
+		src := `package main
+
+import (
+	"flag"
+	"net/http"
+)
+
+func main() {
+	addr := flag.String("addr", "", "")
+	flag.Parse()
+	http.ListenAndServe(*addr, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte(` + "`" + body + "`" + `)) }))
+}
+`
+		if err := os.MkdirAll(filepath.Dir(main), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(main, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(main, mtime, mtime); err != nil { // a set time: two writes in one tick must still differ
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(mod, "go.mod"), []byte("module myaws\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now().Add(-time.Hour)
+	write("one", t0)
+	t.Chdir(mod)
+	dir := t.TempDir()
+	builds := NewBuilds(dir, slog.New(slog.DiscardHandler))
+	get := func() (string, error) {
+		t.Helper()
+		addr, stop, err := builds.Start(t.Context(), "echo")
+		if err != nil {
+			return "", err
+		}
+		defer stop()
+		resp, err := http.Get("http://" + addr + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return string(b), nil
+	}
+	folders := func() int {
+		entries, _ := os.ReadDir(dir)
+		return len(entries)
+	}
+
+	if got, err := get(); err != nil || got != "one" {
+		t.Fatalf("first request: got %q (%v), want one", got, err)
+	}
+	if got, _ := get(); got != "one" || folders() != 1 {
+		t.Fatalf("no edit: got %q and %d build folders, want one and 1", got, folders())
+	}
+	write("two", t0.Add(time.Second))
+	if got, err := get(); err != nil || got != "two" {
+		t.Fatalf("after an edit: got %q (%v), want two", got, err)
+	}
+	if n := folders(); n != 1 {
+		t.Fatalf("%d build folders after the new build, want 1: the old build stays", n)
+	}
+	write("three` + nope + `", t0.Add(2*time.Second)) // does not compile: nope is not defined
+	if _, err := get(); err == nil || !strings.Contains(err.Error(), "building service echo") {
+		t.Fatalf("after a broken edit: got %v, want a build error, not the old binary", err)
+	}
+	write("four", t0.Add(3*time.Second))
+	if got, err := get(); err != nil || got != "four" {
+		t.Fatalf("after the fix: got %q (%v), want four", got, err)
 	}
 }

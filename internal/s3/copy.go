@@ -2,16 +2,16 @@ package s3
 
 import (
 	"cmp"
-	"encoding/json"
 	"encoding/xml"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
 )
 
-// copySource names the source of CopyObject: "bucket/key", escaped as a path.
+// copySource names the source of CopyObject: "bucket/key", escaped as a path, and an optional "?versionId=".
 const copySource = "x-amz-copy-source"
 
 type copyObjectResult struct {
@@ -28,8 +28,15 @@ func (s *service) copyObject(w http.ResponseWriter, r *http.Request, bucket, key
 		return err
 	}
 	src, query, _ := strings.Cut(r.Header.Get(copySource), "?")
+	var srcVersion string
 	if query != "" {
-		return errNotImplemented // shortcut: no versionId in the source yet; phase 12 adds it
+		q, err := url.ParseQuery(query)
+		if err != nil || len(q) != 1 || !q.Has("versionId") {
+			return errInvalidArgument
+		}
+		if srcVersion = q.Get("versionId"); srcVersion == "" {
+			return errInvalidVersion
+		}
 	}
 	srcBucket, srcKey, err := splitPath(src) // splitPath also removes a leading "/"
 	if err != nil || srcBucket == "" || srcKey == "" {
@@ -43,34 +50,43 @@ func (s *service) copyObject(w http.ResponseWriter, r *http.Request, bucket, key
 	default:
 		return errInvalidArgument
 	}
-	if !replace && srcBucket == bucket && srcKey == key {
-		return errInvalidRequest
+	if !replace && srcVersion == "" && srcBucket == bucket && srcKey == key {
+		return errInvalidRequest // a copy of an old version onto its key is how S3 restores it
 	}
 	meta, err := userMeta(r.Header)
 	if err != nil {
 		return err
 	}
 	var (
-		row   objectRow
-		freed bool
+		row                    objectRow
+		state, srcState, srcID string
+		freed                  bool
 	)
 	err = s.meta.update(ctx, func(tx *bolt.Tx) error {
 		if err := checkWrite(tx, bucket, key, r.Header); err != nil {
 			return err
 		}
 		var err error
-		if row, err = getRow(tx, srcBucket, srcKey); err != nil {
+		if state, err = versioning(tx, bucket); err != nil {
 			return err
 		}
+		if srcState, err = versioning(tx, srcBucket); err != nil {
+			return err
+		}
+		if srcVersion == "" {
+			row, err = getRow(tx, srcBucket, srcKey)
+		} else if row, _, _, err = findVersion(tx, srcBucket, srcKey, srcVersion); err == nil && row.Marker {
+			err = errCopyMarker
+		}
+		if err != nil {
+			return err
+		}
+		srcID = row.versionID()
 		if replace {
 			row.Type, row.Meta = cmp.Or(r.Header.Get("Content-Type"), defaultType), meta
 		}
 		row.Modified = time.Now().UTC()
-		v, err := json.Marshal(row)
-		if err != nil {
-			return err
-		}
-		freed, err = link(tx, tableObjects, objectKey(bucket, key), row.Blob, v)
+		freed, err = putLatest(tx, bucket, key, state, &row)
 		return err
 	})
 	if err != nil {
@@ -78,6 +94,10 @@ func (s *service) copyObject(w http.ResponseWriter, r *http.Request, bucket, key
 	}
 	if freed {
 		s.collect(ctx)
+	}
+	setVersion(w.Header(), state, row)
+	if srcState != "" {
+		w.Header().Set("x-amz-copy-source-version-id", srcID)
 	}
 	writeXML(w, http.StatusOK, copyObjectResult{ETag: `"` + row.ETag + `"`, LastModified: row.Modified.Format(timeFormat)})
 	return nil

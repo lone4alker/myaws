@@ -10,15 +10,16 @@ import (
 	bolterrors "go.etcd.io/bbolt/errors"
 )
 
-// The first update creates the tables; a view before it sees none.
+// open creates the tables, so every transaction finds them.
 var (
-	tableBuckets = []byte("buckets")
-	tableObjects = []byte("objects")
-	tableRefs    = []byte("refs") // blob hash → count of rows that use it
-	tableGC      = []byte("gc")   // blob hashes at count 0, waiting for collect
-	tableUploads = []byte("uploads")
-	tableParts   = []byte("parts")
-	tables       = [][]byte{tableBuckets, tableObjects, tableRefs, tableGC, tableUploads, tableParts}
+	tableBuckets  = []byte("buckets")
+	tableObjects  = []byte("objects") // the latest version of each key, if it is an object, so a list and a GET read one row
+	tableRefs     = []byte("refs")    // blob hash → count of rows that use it
+	tableGC       = []byte("gc")      // blob hashes at count 0, waiting for collect
+	tableUploads  = []byte("uploads")
+	tableParts    = []byte("parts")
+	tableVersions = []byte("versions") // the old versions and the delete markers, newest first for each key
+	tables        = [][]byte{tableBuckets, tableObjects, tableRefs, tableGC, tableUploads, tableParts, tableVersions}
 )
 
 // objectKey is the row key in tableObjects; a bucket name has no "/", so the split is unique.
@@ -36,18 +37,8 @@ type meta struct {
 	timeout time.Duration
 }
 
-// update creates the tables in the same transaction, so fn always finds them.
 func (m meta) update(ctx context.Context, fn func(*bolt.Tx) error) error {
-	return m.open(ctx, func(db *bolt.DB) error {
-		return db.Update(func(tx *bolt.Tx) error {
-			for _, t := range tables {
-				if _, err := tx.CreateBucketIfNotExists(t); err != nil {
-					return err
-				}
-			}
-			return fn(tx)
-		})
-	})
+	return m.open(ctx, func(db *bolt.DB) error { return db.Update(fn) })
 }
 
 func (m meta) view(ctx context.Context, fn func(*bolt.Tx) error) error {
@@ -66,5 +57,29 @@ func (m meta) open(ctx context.Context, fn func(*bolt.DB) error) error {
 	if err != nil {
 		return fmt.Errorf("opening %s: %w", m.path, err)
 	}
+	if err := createTables(db); err != nil {
+		return errors.Join(fmt.Errorf("creating the tables in %s: %w", m.path, err), db.Close())
+	}
 	return errors.Join(fn(db), db.Close())
+}
+
+// createTables writes only when a table is missing: in a new meta.db, or in one from before that table existed.
+func createTables(db *bolt.DB) error {
+	missing := false
+	if err := db.View(func(tx *bolt.Tx) error {
+		for _, t := range tables {
+			missing = missing || tx.Bucket(t) == nil
+		}
+		return nil
+	}); err != nil || !missing {
+		return err
+	}
+	return db.Update(func(tx *bolt.Tx) error {
+		for _, t := range tables {
+			if _, err := tx.CreateBucketIfNotExists(t); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

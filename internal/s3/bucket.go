@@ -15,7 +15,8 @@ const timeFormat = "2006-01-02T15:04:05.000Z"
 
 // bucketRow is the value of a row in tableBuckets.
 type bucketRow struct {
-	Created time.Time `json:"created"`
+	Created    time.Time `json:"created"`
+	Versioning string    `json:"versioning,omitempty"` // "", Enabled or Suspended
 }
 
 type listAllMyBucketsResult struct {
@@ -29,15 +30,18 @@ type bucketXML struct {
 }
 
 func bucketExists(tx *bolt.Tx, name string) bool {
-	b := tx.Bucket(tableBuckets)
-	return b != nil && b.Get([]byte(name)) != nil
+	return tx.Bucket(tableBuckets).Get([]byte(name)) != nil
 }
 
-// bucketEmpty seeks to "name/", not "name", so keys of bucket "name2" do not count.
+// bucketEmpty seeks to "name/", not "name", so keys of bucket "name2" do not count. Old versions and delete markers count.
 func bucketEmpty(tx *bolt.Tx, name string) bool {
 	prefix := objectKey(name, "")
-	k, _ := tx.Bucket(tableObjects).Cursor().Seek(prefix)
-	return !bytes.HasPrefix(k, prefix)
+	for _, t := range [][]byte{tableObjects, tableVersions} {
+		if k, _ := tx.Bucket(t).Cursor().Seek(prefix); bytes.HasPrefix(k, prefix) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *service) createBucket(w http.ResponseWriter, r *http.Request, name string) error {
@@ -99,11 +103,7 @@ func (s *service) deleteBucket(w http.ResponseWriter, r *http.Request, name stri
 func (s *service) listBuckets(w http.ResponseWriter, r *http.Request) error {
 	var res listAllMyBucketsResult
 	err := s.meta.view(r.Context(), func(tx *bolt.Tx) error {
-		b := tx.Bucket(tableBuckets)
-		if b == nil {
-			return nil
-		}
-		return b.ForEach(func(k, v []byte) error {
+		return tx.Bucket(tableBuckets).ForEach(func(k, v []byte) error {
 			var row bucketRow
 			if err := json.Unmarshal(v, &row); err != nil {
 				return err

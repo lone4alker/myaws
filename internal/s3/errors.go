@@ -42,6 +42,10 @@ var (
 	errEntityTooSmall          = &apiError{"EntityTooSmall", http.StatusBadRequest, "Your proposed upload is smaller than the minimum allowed object size."}
 	errPreconditionFailed      = &apiError{"PreconditionFailed", http.StatusPreconditionFailed, "At least one of the pre-conditions you specified did not hold."}
 	errInvalidRequest          = &apiError{"InvalidRequest", http.StatusBadRequest, "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata."}
+	errCopyMarker              = &apiError{"InvalidRequest", http.StatusBadRequest, "The source of a copy request may not specifically refer to a delete marker by version id."}
+	errInvalidVersion          = &apiError{"InvalidArgument", http.StatusBadRequest, "Invalid version id specified"}
+	errNoSuchVersion           = &apiError{"NoSuchVersion", http.StatusNotFound, "The specified version does not exist."}
+	errInvalidKey              = &apiError{"InvalidArgument", http.StatusBadRequest, "A key cannot contain the character U+0000."}
 )
 
 type errorBody struct {

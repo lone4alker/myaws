@@ -3,7 +3,6 @@ package s3
 import (
 	"bytes"
 	"encoding/base64"
-	"encoding/json"
 	"encoding/xml"
 	"net/http"
 	"strconv"
@@ -42,13 +41,10 @@ type prefixXML struct{ Prefix string }
 func (s *service) listObjects(w http.ResponseWriter, r *http.Request, bucket string) error {
 	q := r.URL.Query()
 	res := listBucketResult{Name: bucket, Prefix: q.Get("prefix"), Delimiter: q.Get("delimiter"),
-		StartAfter: q.Get("start-after"), ContinuationToken: q.Get("continuation-token"), MaxKeys: maxListKeys}
-	if v := q.Get("max-keys"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 0 {
-			return errInvalidArgument
-		}
-		res.MaxKeys = min(n, maxListKeys)
+		StartAfter: q.Get("start-after"), ContinuationToken: q.Get("continuation-token")}
+	var err error
+	if res.MaxKeys, err = maxKeys(q.Get("max-keys")); err != nil {
+		return err
 	}
 	// The token is the next key to read; "\x00" makes a seek start after start-after.
 	seek := objectKey(bucket, res.Prefix)
@@ -63,7 +59,7 @@ func (s *service) listObjects(w http.ResponseWriter, r *http.Request, bucket str
 		seek = maxBytes(seek, objectKey(bucket, string(next)))
 	}
 	base, prefix := objectKey(bucket, ""), objectKey(bucket, res.Prefix)
-	err := s.meta.view(r.Context(), func(tx *bolt.Tx) error {
+	err = s.meta.view(r.Context(), func(tx *bolt.Tx) error {
 		if !bucketExists(tx, bucket) {
 			return errNoSuchBucket
 		}
@@ -81,8 +77,8 @@ func (s *service) listObjects(w http.ResponseWriter, r *http.Request, bucket str
 				k, v = c.Seek(append(objectKey(bucket, p), 0xff)) // keys are UTF-8, so no key under p has 0xff next
 				continue
 			}
-			var row objectRow
-			if err := json.Unmarshal(v, &row); err != nil {
+			row, err := decodeRow(v)
+			if err != nil {
 				return err
 			}
 			res.Contents = append(res.Contents, objectXML{Key: key, LastModified: row.Modified.Format(timeFormat),
@@ -96,6 +92,18 @@ func (s *service) listObjects(w http.ResponseWriter, r *http.Request, bucket str
 	}
 	writeXML(w, http.StatusOK, res)
 	return nil
+}
+
+// maxKeys reads the max-keys parameter: 1000 at most, and 1000 when it is absent.
+func maxKeys(v string) (int, error) {
+	if v == "" {
+		return maxListKeys, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, errInvalidArgument
+	}
+	return min(n, maxListKeys), nil
 }
 
 // commonPrefix rolls key up to the prefix, the text after it, and the delimiter: S3's "folder".

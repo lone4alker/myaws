@@ -6,13 +6,15 @@ import (
 	"unicode/utf8"
 )
 
-// checkKey applies the S3 key rule: 1 to 1024 bytes of UTF-8.
+// checkKey applies the S3 key rule: 1 to 1024 bytes of UTF-8. A 0 byte ends a key in tableVersions, and XML cannot carry it.
 func checkKey(k string) error {
 	switch {
 	case len(k) > 1024:
 		return errKeyTooLong
 	case !utf8.ValidString(k):
 		return errInvalidURI
+	case strings.ContainsRune(k, 0):
+		return errInvalidKey
 	}
 	return nil
 }

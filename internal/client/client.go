@@ -66,5 +66,8 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 	} else {
 		e.Message = strings.TrimSpace(string(body)) // not S3 XML, such as the text of a 416
 	}
+	if resp.Header.Get("x-amz-delete-marker") == "true" { // only the headers name the marker, and a HEAD reply has no body
+		e.Message = "version " + Printable(resp.Header.Get(versionHeader)) + " is a delete marker"
+	}
 	return nil, fmt.Errorf("%s %s: %w", req.Method, req.URL.EscapedPath(), e)
 }

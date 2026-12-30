@@ -24,14 +24,14 @@ func TestUpload(t *testing.T) {
 	}
 	data := bytes.Repeat([]byte("0123456789abcdef"), PartSize/16+1) // two parts: PartSize, then 16 bytes
 	opts := PutOptions{Type: "text/plain", Meta: map[string]string{"color": "blue"}}
-	if etag, err := c.Upload(ctx, "photos", "small.txt", strings.NewReader("hello"), 5, PutOptions{}); err != nil || strings.Contains(etag, "-") {
-		t.Fatalf("Upload of 5 bytes: got ETag %q (%v), want the ETag of one PUT", etag, err)
+	if w, err := c.Upload(ctx, "photos", "small.txt", strings.NewReader("hello"), 5, PutOptions{}); err != nil || strings.Contains(w.ETag, "-") {
+		t.Fatalf("Upload of 5 bytes: got %+v (%v), want the ETag of one PUT", w, err)
 	}
-	etag, err := c.Upload(ctx, "photos", "big.bin", bytes.NewReader(data), int64(len(data)), opts)
-	if err != nil || !strings.HasSuffix(etag, `-2"`) {
-		t.Fatalf("Upload above PartSize: got ETag %q (%v), want one that ends in -2", etag, err)
+	w, err := c.Upload(ctx, "photos", "big.bin", bytes.NewReader(data), int64(len(data)), opts)
+	if err != nil || !strings.HasSuffix(w.ETag, `-2"`) || w.VersionID != "" {
+		t.Fatalf("Upload above PartSize: got %+v (%v), want an ETag that ends in -2, and no version", w, err)
 	}
-	r, err := c.GetObject(ctx, "photos", "big.bin", "")
+	r, err := c.GetObject(ctx, "photos", "big.bin", GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,8 +40,8 @@ func TestUpload(t *testing.T) {
 	if err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("GetObject: got %d bytes (%v), want the %d bytes sent", len(got), err, len(data))
 	}
-	o, err := c.HeadObject(ctx, "photos", "big.bin")
-	if err != nil || o.ETag != etag || o.Type != "text/plain" || o.Meta["color"] != "blue" {
+	o, err := c.HeadObject(ctx, "photos", "big.bin", "")
+	if err != nil || o.ETag != w.ETag || o.Type != "text/plain" || o.Meta["color"] != "blue" {
 		t.Fatalf("HeadObject: got %+v (%v)", o, err)
 	}
 

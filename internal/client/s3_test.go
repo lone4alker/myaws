@@ -27,16 +27,16 @@ func newClient(t *testing.T) *Client {
 
 func putString(t *testing.T, c *Client, key, body string, opts PutOptions) string {
 	t.Helper()
-	etag, err := c.PutObject(t.Context(), "photos", key, strings.NewReader(body), int64(len(body)), opts)
+	w, err := c.PutObject(t.Context(), "photos", key, strings.NewReader(body), int64(len(body)), opts)
 	if err != nil {
 		t.Fatalf("PutObject %q: %v", key, err)
 	}
-	return etag
+	return w.ETag
 }
 
 func getString(t *testing.T, c *Client, key, rng string) string {
 	t.Helper()
-	r, err := c.GetObject(t.Context(), "photos", key, rng)
+	r, err := c.GetObject(t.Context(), "photos", key, GetOptions{Range: rng})
 	if err != nil {
 		t.Fatalf("GetObject %q: %v", key, err)
 	}
@@ -79,7 +79,7 @@ func TestObjects(t *testing.T) {
 	if got := getString(t, c, "2024/cat.txt", "bytes=0-4"); got != "hello" {
 		t.Fatalf("GetObject with a range: got %q", got)
 	}
-	o, err := c.HeadObject(ctx, "photos", "2024/cat.txt")
+	o, err := c.HeadObject(ctx, "photos", "2024/cat.txt", "")
 	if err != nil || o.Size != 11 || o.ETag != etag || o.Type != "text/plain" || o.Meta["color"] != "blue" || o.LastModified.IsZero() {
 		t.Fatalf("HeadObject: got %+v (%v)", o, err)
 	}
@@ -87,10 +87,10 @@ func TestObjects(t *testing.T) {
 	if got := getString(t, c, "empty", ""); got != "" {
 		t.Fatalf("GetObject of an empty object: got %q", got)
 	}
-	if err := c.DeleteObject(ctx, "photos", "2024/cat.txt"); err != nil {
+	if _, err := c.DeleteObject(ctx, "photos", "2024/cat.txt", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.HeadObject(ctx, "photos", "2024/cat.txt"); err == nil {
+	if _, err := c.HeadObject(ctx, "photos", "2024/cat.txt", ""); err == nil {
 		t.Fatal("HeadObject after DeleteObject succeeded")
 	}
 }
@@ -99,14 +99,14 @@ func TestCopyObject(t *testing.T) {
 	c := newClient(t)
 	ctx := t.Context()
 	etag := putString(t, c, "2024/a b?100%", "hello", PutOptions{Type: "text/plain", Meta: map[string]string{"color": "blue"}})
-	if got, err := c.CopyObject(ctx, "photos", "2024/a b?100%", "photos", "b", false, PutOptions{}); err != nil || got != etag {
-		t.Fatalf("CopyObject: got ETag %q (%v), want %q", got, err, etag)
+	if got, err := c.CopyObject(ctx, "photos", "2024/a b?100%", "photos", "b", false, PutOptions{}); err != nil || got.ETag != etag || got.VersionID != "" {
+		t.Fatalf("CopyObject: got %+v (%v), want ETag %q and no version", got, err, etag)
 	}
 	if _, err := c.CopyObject(ctx, "photos", "2024/a b?100%", "photos", "c", true, PutOptions{Type: "image/png"}); err != nil {
 		t.Fatal(err)
 	}
 	for key, want := range map[string]string{"b": "text/plain blue", "c": "image/png "} {
-		o, err := c.HeadObject(ctx, "photos", key)
+		o, err := c.HeadObject(ctx, "photos", key, "")
 		if got := o.Type + " " + o.Meta["color"]; err != nil || got != want {
 			t.Errorf("HeadObject %s: got %q (%v), want %q", key, got, err, want)
 		}
@@ -182,10 +182,10 @@ func TestKeysRoundTrip(t *testing.T) {
 func TestErrors(t *testing.T) {
 	c := newClient(t)
 	ctx := t.Context()
-	_, getErr := c.GetObject(ctx, "photos", "nope", "")
-	_, headErr := c.HeadObject(ctx, "photos", "nope")
+	_, getErr := c.GetObject(ctx, "photos", "nope", GetOptions{})
+	_, headErr := c.HeadObject(ctx, "photos", "nope", "")
 	putString(t, c, "k", "hello", PutOptions{})
-	_, rangeErr := c.GetObject(ctx, "photos", "k", "bytes=50-60")
+	_, rangeErr := c.GetObject(ctx, "photos", "k", GetOptions{Range: "bytes=50-60"})
 	tests := []struct {
 		name       string
 		err        error
@@ -206,7 +206,7 @@ func TestErrors(t *testing.T) {
 			}
 		})
 	}
-	if err := c.DeleteObject(ctx, "photos", ""); !errors.Is(err, errNoKey) {
+	if _, err := c.DeleteObject(ctx, "photos", "", ""); !errors.Is(err, errNoKey) {
 		t.Fatalf("DeleteObject with no key: got %v", err)
 	}
 	if err := c.HeadBucket(ctx, "photos"); err != nil {

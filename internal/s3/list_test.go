@@ -126,7 +126,7 @@ func TestListErrors(t *testing.T) {
 		{"bad token", "GET", "/photos?list-type=2&continuation-token=%25%25", "", 400, "InvalidArgument"},
 		{"missing bucket", "GET", "/nope?list-type=2", "", 404, "NoSuchBucket"},
 		{"ListObjects V1", "GET", "/photos", "", 501, "NotImplemented"},
-		{"other query", "GET", "/photos?versions", "", 501, "NotImplemented"},
+		{"other query", "GET", "/photos?tagging", "", 501, "NotImplemented"},
 	})
 }
 

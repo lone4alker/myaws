@@ -43,6 +43,15 @@ func (s *service) serve(w http.ResponseWriter, r *http.Request) error {
 		return errInvalidURI
 	case bucket != "" && key == "" && r.Method == http.MethodGet && q.Get("list-type") == "2":
 		return s.listObjects(w, r, bucket)
+	case bucket != "" && key == "" && r.Method == http.MethodGet && q.Has("versions"):
+		return s.listVersions(w, r, bucket)
+	case bucket != "" && key == "" && q.Has("versioning"):
+		switch r.Method {
+		case http.MethodPut:
+			return s.putVersioning(r, bucket)
+		case http.MethodGet:
+			return s.getVersioning(w, r, bucket)
+		}
 	case key != "" && r.Method == http.MethodPost && q.Has("uploads"):
 		return s.createUpload(w, r, bucket, key)
 	case key != "" && q.Has("uploadId"):
@@ -59,6 +68,17 @@ func (s *service) serve(w http.ResponseWriter, r *http.Request) error {
 			return s.abortUpload(w, r, bucket, key, id)
 		case http.MethodGet:
 			return s.listParts(w, r, bucket, key, id)
+		}
+	case key != "" && q.Has("versionId"):
+		id := q.Get("versionId")
+		if id == "" {
+			return errInvalidVersion
+		}
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			return s.getObject(w, r, bucket, key, id)
+		case http.MethodDelete:
+			return s.deleteObject(w, r, bucket, key, id)
 		}
 	case r.URL.RawQuery != "":
 		return errNotImplemented // other subresources do not exist, so "PUT /b?acl" cannot create a bucket
@@ -85,9 +105,9 @@ func (s *service) serve(w http.ResponseWriter, r *http.Request) error {
 			}
 			return s.putObject(w, r, bucket, key)
 		case http.MethodGet, http.MethodHead:
-			return s.getObject(w, r, bucket, key)
+			return s.getObject(w, r, bucket, key, "")
 		case http.MethodDelete:
-			return s.deleteObject(w, r, bucket, key)
+			return s.deleteObject(w, r, bucket, key, "")
 		}
 	}
 	return errMethodNotAllowed

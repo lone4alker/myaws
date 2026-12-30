@@ -27,19 +27,20 @@ const (
 
 // dialog is a popup that asks for text: where a file or a copy goes, or the name of a new bucket.
 type dialog struct {
-	kind      dialogKind
-	dir       string // a relative file path starts here
-	srcBucket string // the object that a copy dialog copies
-	srcKey    string
-	exists    existsErr // after a 412: the next enter replaces this object, if it is still the same
-	labels    []string
-	inputs    []textinput.Model
-	focus     int
-	err       string
-	busy      bool     // the request is on its way
-	progress  progress // how far the upload is, while busy
-	width     int
-	keys      keyMap
+	kind       dialogKind
+	dir        string // a relative file path starts here
+	srcBucket  string // the object that a copy dialog copies
+	srcKey     string
+	srcVersion string    // its version; "" is the latest
+	exists     existsErr // after a 412: the next enter replaces this object, if it is still the same
+	labels     []string
+	inputs     []textinput.Model
+	focus      int
+	err        string
+	busy       bool     // the request is on its way
+	progress   progress // how far the upload is, while busy
+	width      int
+	keys       keyMap
 }
 
 func newInput(value, placeholder string) textinput.Model {
@@ -63,8 +64,8 @@ func newUploadDialog(dest, dir string, keys keyMap, width int) dialog {
 }
 
 // newCopyDialog asks where a copy of bucket/key goes, and for a new type and metadata; To starts at the source.
-func newCopyDialog(bucket, key string, keys keyMap, width int) dialog {
-	d := dialog{kind: copyDialog, srcBucket: bucket, srcKey: key, keys: keys, labels: []string{"To", "Type", "Meta"},
+func newCopyDialog(bucket, key, version string, keys keyMap, width int) dialog {
+	d := dialog{kind: copyDialog, srcBucket: bucket, srcKey: key, srcVersion: version, keys: keys, labels: []string{"To", "Type", "Meta"},
 		inputs: []textinput.Model{newInput(bucket+"/"+key, "bucket/folder/"),
 			newInput("", "the type of the source"), newInput("", "color=blue, team=docs")}}
 	return d.focusOn(0).resize(width)
@@ -131,7 +132,7 @@ func (d dialog) submit() (submitMsg, error) {
 		}
 		return submitMsg{kind: bucketDialog, bucket: name}, nil
 	}
-	s := submitMsg{kind: d.kind, srcBucket: d.srcBucket, srcKey: d.srcKey}
+	s := submitMsg{kind: d.kind, srcBucket: d.srcBucket, srcKey: d.srcKey, srcVersion: d.srcVersion}
 	to, name := d.inputs[0].Value(), path.Base(d.srcKey)
 	if d.kind == uploadDialog {
 		s.file = strings.Trim(strings.TrimSpace(d.inputs[0].Value()), `"'`) // a dropped file comes in quotes
@@ -199,7 +200,11 @@ func (d dialog) View() string {
 	}
 	lines := []string{strongStyle.Render(title), ""}
 	if d.kind == copyDialog {
-		from := mutedStyle.Render(fmt.Sprintf("%-5s  ", "From")) + textStyle.Render(client.Printable(d.srcBucket+"/"+d.srcKey))
+		src := d.srcBucket + "/" + d.srcKey
+		if d.srcVersion != "" {
+			src += " · version " + d.srcVersion // a copy onto its own key restores this version
+		}
+		from := mutedStyle.Render(fmt.Sprintf("%-5s  ", "From")) + textStyle.Render(client.Printable(src))
 		lines = append(lines, ansi.Truncate(from, inner, "…"))
 	}
 	for i, in := range d.inputs {

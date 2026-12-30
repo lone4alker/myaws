@@ -45,6 +45,7 @@ type app struct {
 	picking  bool // the file picker fills the File field of the dialog
 	viewing  bool // the viewer replaces the list
 	help     bool
+	quitting bool // a quit waits until the running upload stops
 	focus    focus
 	keys     keyMap
 
@@ -100,6 +101,9 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.browser, cmd = a.browser.Update(msg)
 		return a, cmd
 	case submitMsg:
+		if a.quitting {
+			return a, tea.Quit // the quit came between enter and this message: no upload started
+		}
 		if msg.kind == uploadDialog {
 			msg.progress = make(chan progress, 1)
 		}
@@ -111,10 +115,15 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil // the reply came first: the upload is over
 		}
 		a.dialog.progress = msg.progress
-		a.browser.setStatus(info, fmt.Sprintf("uploading %s… %d%%", client.Printable(msg.target), msg.percent()))
+		if !a.quitting {
+			a.browser.setStatus(info, fmt.Sprintf("uploading %s… %d%%", client.Printable(msg.target), msg.percent()))
+		}
 		return a, waitProgress(msg.ch)
 	case replyMsg:
 		a.dialog.busy = false
+		if a.quitting {
+			return a, tea.Quit // the upload has stopped, and the client has aborted it
+		}
 		if e, failed := msg.msg.(errMsg); failed {
 			a.dialog = a.dialog.failed(e.err)
 		} else {
@@ -134,7 +143,7 @@ func (a app) key(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	switch {
 	case key.Matches(msg, a.keys.ForceQuit):
-		return a, tea.Quit
+		return a.quit()
 	case a.picking:
 		a.upload, cmd = a.upload.Update(msg)
 	case a.asking:
@@ -142,7 +151,7 @@ func (a app) key(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case a.browser.confirm != nil:
 		a.browser, cmd = a.browser.Update(msg)
 	case key.Matches(msg, a.keys.Quit):
-		return a, tea.Quit
+		return a.quit()
 	case key.Matches(msg, a.keys.Help):
 		a.help = !a.help
 	case a.viewing:
@@ -188,10 +197,27 @@ func (a app) key(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return a, cmd
 }
 
+// quit waits for a running upload to stop: a process that ends first leaves the parts on disk.
+func (a app) quit() (tea.Model, tea.Cmd) {
+	if a.quitting || !a.dialog.busy || a.dialog.kind != uploadDialog {
+		return a, tea.Quit
+	}
+	a.quitting = true
+	if a.browser.cancel != nil { // nil until the submitMsg of the first upload arrives
+		a.browser.cancel()
+	}
+	a.browser.setStatus(info, "stopping the upload, so s3d frees its parts… press ctrl+c to quit now")
+	return a, nil
+}
+
 // askCopy opens the copy dialog for the selected object; the viewer shows that object too.
 func (a app) askCopy() app {
-	if e, ok := a.browser.selected(); ok && !e.dir {
-		a.asking, a.dialog = true, newCopyDialog(a.browser.bucket, e.key, a.keys, a.dialogWidth())
+	e, ok := a.browser.selected()
+	switch {
+	case ok && e.marker:
+		a.browser.setStatus(info, "a delete marker has no data to copy")
+	case ok && !e.dir:
+		a.asking, a.dialog = true, newCopyDialog(a.browser.bucket, e.key, e.version, a.keys, a.dialogWidth())
 	}
 	return a
 }
@@ -265,6 +291,8 @@ func (a app) commands() string {
 		return ""
 	case a.browser.bucket == "":
 		return hint("n", "new bucket", "x", "delete")
+	case a.browser.versions:
+		return hint("v", "hide versions", "c", "restore")
 	}
 	return hint("u", "upload", "d", "download", "x", "delete")
 }
@@ -274,7 +302,11 @@ func (a app) footer() string {
 	b := a.browser
 	if b.confirm != nil {
 		ask := errStyle.Bold(true).Render(" " + b.status)
-		return ansi.Truncate(ask+"   "+hint("y", "delete", "n", "keep"), a.width, "…")
+		yes, no := "delete", "keep"
+		if v := b.confirm.versioning; v != "" {
+			yes, no = map[string]string{client.VersioningEnabled: "turn on", client.VersioningSuspended: "suspend"}[v], "cancel"
+		}
+		return ansi.Truncate(ask+"   "+hint("y", yes, "n", no), a.width, "…")
 	}
 	pos, name := b.where()
 	keys := hint("enter", "open", "esc", "back", "r", "refresh", "?", "keys", "q", "quit")
@@ -291,7 +323,11 @@ func (a app) footer() string {
 		keys = hint("enter", "open", "r", "refresh", "?", "keys", "q", "quit")
 	}
 	style := map[statusKind]lipgloss.Style{info: mutedStyle, ok: accentStyle, bad: errStyle}[b.kind]
-	status, left := cmp.Or(b.status, "Ready"), strongStyle.Render(" "+pos+"  "+name)
+	idle := "Ready"
+	if b.bucket != "" && b.versioning != "" {
+		idle = "versioning " + versioningText(b.versioning) // the list title has no room for it
+	}
+	status, left := cmp.Or(b.status, idle), strongStyle.Render(" "+pos+"  "+name)
 	if b.offline {
 		status, left = b.status, errStyle.Bold(true).Render(" ✗ no connection")+mutedStyle.Render(" · go run ./cmd/gateway")
 	}

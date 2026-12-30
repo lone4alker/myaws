@@ -137,8 +137,11 @@ func (s *service) uploadPart(w http.ResponseWriter, r *http.Request, bucket, key
 		if _, err := getUpload(tx, bucket, key, id); err != nil { // an Abort or a Complete can win while the body arrives
 			return err
 		}
+		if err := s.blobs.place(ctx, tb); err != nil {
+			return err
+		}
 		var err error
-		freed, err = s.store(ctx, tx, tableParts, partKey(bucket, id, n), tb, v)
+		freed, err = link(tx, tableParts, partKey(bucket, id, n), tb.hash, v)
 		return err
 	})
 	if err != nil {
@@ -210,11 +213,10 @@ func (s *service) completeUpload(w http.ResponseWriter, r *http.Request, bucket,
 	}
 	row := objectRow{Blob: tb.hash, Size: tb.size, ETag: fmt.Sprintf("%x-%d", sums.Sum(nil), len(parts)),
 		Type: u.Type, Meta: u.Meta, Modified: time.Now().UTC()}
-	v, err := json.Marshal(row)
-	if err != nil {
-		return err
-	}
-	var freed bool
+	var (
+		freed bool
+		state string
+	)
 	err = s.meta.update(ctx, func(tx *bolt.Tx) error {
 		// An Abort, another Complete, an UploadPart or a PUT can win during the copy.
 		if _, err := getUpload(tx, bucket, key, id); err != nil {
@@ -230,7 +232,13 @@ func (s *service) completeUpload(w http.ResponseWriter, r *http.Request, bucket,
 		if !slices.EqualFunc(now, parts, func(a, b objectRow) bool { return a.Blob == b.Blob }) {
 			return errInvalidPart
 		}
-		freedOld, err := s.store(ctx, tx, tableObjects, objectKey(bucket, key), tb, v)
+		if state, err = versioning(tx, bucket); err != nil {
+			return err
+		}
+		if err := s.blobs.place(ctx, tb); err != nil {
+			return err
+		}
+		freedOld, err := putLatest(tx, bucket, key, state, &row)
 		if err != nil {
 			return err
 		}
@@ -244,6 +252,7 @@ func (s *service) completeUpload(w http.ResponseWriter, r *http.Request, bucket,
 	if freed {
 		s.collect(ctx)
 	}
+	setVersion(w.Header(), state, row)
 	writeXML(w, http.StatusOK, completeMultipartUploadResult{Bucket: bucket, Key: key, ETag: `"` + row.ETag + `"`})
 	return nil
 }
@@ -284,8 +293,8 @@ func (s *service) listParts(w http.ResponseWriter, r *http.Request, bucket, key,
 			if err != nil {
 				return fmt.Errorf("part key %q: %w", k, err)
 			}
-			var row objectRow
-			if err := json.Unmarshal(v, &row); err != nil {
+			row, err := decodeRow(v)
+			if err != nil {
 				return err
 			}
 			res.Parts = append(res.Parts, partXML{PartNumber: n, LastModified: row.Modified.Format(timeFormat),
@@ -306,10 +315,7 @@ func getUpload(tx *bolt.Tx, bucket, key, id string) (uploadRow, error) {
 	if !bucketExists(tx, bucket) {
 		return u, errNoSuchBucket
 	}
-	var v []byte
-	if t := tx.Bucket(tableUploads); t != nil { // a meta.db from before multipart has the table after its next update
-		v = t.Get(uploadKey(bucket, id))
-	}
+	v := tx.Bucket(tableUploads).Get(uploadKey(bucket, id))
 	if v == nil {
 		return u, errNoSuchUpload
 	}
@@ -330,8 +336,8 @@ func listedParts(tx *bolt.Tx, bucket, id string, list []completePart) ([]objectR
 		if v == nil {
 			return nil, errInvalidPart
 		}
-		var row objectRow
-		if err := json.Unmarshal(v, &row); err != nil {
+		row, err := decodeRow(v)
+		if err != nil {
 			return nil, err
 		}
 		if strings.Trim(p.ETag, `"`) != row.ETag {
@@ -346,14 +352,11 @@ func listedParts(tx *bolt.Tx, bucket, id string, list []completePart) ([]objectR
 func dropUploads(tx *bolt.Tx, prefix []byte) (bool, error) {
 	freed := false
 	for _, k := range keysWithPrefix(tx.Bucket(tableParts), prefix) {
-		f, err := release(tx, tableParts, k)
+		f, err := removeRow(tx, tableParts, k)
 		if err != nil {
 			return false, err
 		}
 		freed = freed || f
-		if err := tx.Bucket(tableParts).Delete(k); err != nil {
-			return false, err
-		}
 	}
 	for _, k := range keysWithPrefix(tx.Bucket(tableUploads), prefix) {
 		if err := tx.Bucket(tableUploads).Delete(k); err != nil {

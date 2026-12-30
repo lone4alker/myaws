@@ -26,6 +26,18 @@ type listedMsg struct {
 	page           client.ListPage
 }
 
+// listedVersionsMsg is all versions and delete markers of one folder.
+type listedVersionsMsg struct {
+	bucket, prefix string
+	page           client.VersionsPage
+}
+
+// versioningMsg is the versioning state of a bucket; changed means the user just set it.
+type versioningMsg struct {
+	bucket, status string
+	changed        bool
+}
+
 // doneMsg reports an action that worked; reload asks the browser to list again and select focus.
 type doneMsg struct {
 	text   string
@@ -47,8 +59,8 @@ func (e existsErr) Error() string {
 type retryMsg struct{} // time to ask the gateway again
 
 type headMsg struct {
-	bucket, key string
-	obj         client.Object
+	bucket, key, version string
+	obj                  client.Object
 }
 
 type viewMsg struct {
@@ -62,6 +74,7 @@ type submitMsg struct {
 	kind              dialogKind
 	file, bucket, key string
 	srcBucket, srcKey string
+	srcVersion        string            // copy this version of the source; "" is the latest
 	replace           bool              // the copy takes opts.Type and opts.Meta, not those of the source
 	opts              client.PutOptions // the conditions of the write, and the type and metadata
 	progress          chan progress     // an upload reports on it; putCmd closes it
@@ -141,24 +154,28 @@ func createBucketCmd(ctx context.Context, c *client.Client, bucket string) tea.C
 	}
 }
 
-func headCmd(ctx context.Context, c *client.Client, bucket, key string) tea.Cmd {
+func headCmd(ctx context.Context, c *client.Client, bucket string, e entry) tea.Cmd {
 	return func() tea.Msg {
-		o, err := c.HeadObject(ctx, bucket, key)
+		o, err := c.HeadObject(ctx, bucket, e.key, e.version)
 		if err != nil {
 			return errMsg{err}
 		}
-		return headMsg{bucket, key, o}
+		return headMsg{bucket, e.key, e.version, o}
 	}
 }
 
-// viewCmd reads the start of an object with a range GET, for the viewer.
-func viewCmd(ctx context.Context, c *client.Client, bucket, key string, size int64) tea.Cmd {
+// viewCmd reads the start of an object version with a range GET, for the viewer.
+func viewCmd(ctx context.Context, c *client.Client, bucket string, e entry) tea.Cmd {
+	key, size := e.key, e.size
 	return func() tea.Msg {
 		name := client.Printable(bucket + "/" + key)
+		if e.version != "" {
+			name += " · version " + client.Printable(e.version)
+		}
 		if size == 0 {
 			return viewMsg{name: name, note: "The object is empty."}
 		}
-		body, err := c.GetObject(ctx, bucket, key, fmt.Sprintf("bytes=0-%d", viewLimit-1))
+		body, err := c.GetObject(ctx, bucket, key, client.GetOptions{VersionID: e.version, Range: fmt.Sprintf("bytes=0-%d", viewLimit-1)})
 		if err != nil {
 			return errMsg{err}
 		}
@@ -199,6 +216,46 @@ func listCmd(ctx context.Context, c *client.Client, bucket, prefix string) tea.C
 	}
 }
 
+// versionsCmd lists all versions and delete markers of one folder.
+func versionsCmd(ctx context.Context, c *client.Client, bucket, prefix string) tea.Cmd {
+	return func() tea.Msg {
+		// shortcut: it reads all pages of a folder at once, as listCmd does.
+		var all client.VersionsPage
+		in := client.VersionsInput{Prefix: prefix, Delimiter: "/"}
+		for {
+			page, err := c.ListObjectVersions(ctx, bucket, in)
+			if err != nil {
+				return errMsg{err}
+			}
+			all.Versions = append(all.Versions, page.Versions...)
+			all.Prefixes = append(all.Prefixes, page.Prefixes...)
+			if !page.Truncated {
+				return listedVersionsMsg{bucket, prefix, all}
+			}
+			in.KeyMarker, in.VersionIDMarker = page.NextKeyMarker, page.NextVersionIDMarker
+		}
+	}
+}
+
+func versioningCmd(ctx context.Context, c *client.Client, bucket string) tea.Cmd {
+	return func() tea.Msg {
+		status, err := c.GetBucketVersioning(ctx, bucket)
+		if err != nil {
+			return errMsg{err}
+		}
+		return versioningMsg{bucket: bucket, status: status}
+	}
+}
+
+func setVersioningCmd(ctx context.Context, c *client.Client, bucket, status string) tea.Cmd {
+	return func() tea.Msg {
+		if err := c.PutBucketVersioning(ctx, bucket, status); err != nil {
+			return errMsg{err}
+		}
+		return versioningMsg{bucket, status, true}
+	}
+}
+
 // putCmd uploads s.file with s.opts, and reports on s.progress.
 func putCmd(ctx context.Context, c *client.Client, s submitMsg) tea.Cmd {
 	bucket, key, file := s.bucket, s.key, s.file
@@ -220,25 +277,28 @@ func putCmd(ctx context.Context, c *client.Client, s submitMsg) tea.Cmd {
 		opts.Type = cmp.Or(opts.Type, mime.TypeByExtension(filepath.Ext(file)))
 		if opts.IfNoneMatch && fi.Size() > client.PartSize {
 			// s3d checks the condition at Complete, after all parts: ask before the parts go out.
-			if o, err := c.HeadObject(ctx, bucket, key); err == nil {
+			if o, err := c.HeadObject(ctx, bucket, key, ""); err == nil {
 				return errMsg{existsErr{bucket + "/" + key, o.ETag}}
 			}
 		}
 		body := &progressReader{r: f, p: progress{target: bucket + "/" + key, total: fi.Size()}, ch: s.progress}
-		if _, err := c.Upload(ctx, bucket, key, body, fi.Size(), opts); err != nil {
+		res, err := c.Upload(ctx, bucket, key, body, fi.Size(), opts)
+		if err != nil {
 			return errMsg{exists(ctx, c, bucket, key, err)}
 		}
-		return doneMsg{fmt.Sprintf("uploaded %s (%s)", client.Printable(bucket+"/"+key), humanSize(fi.Size())), true, key}
+		return doneMsg{fmt.Sprintf("uploaded %s (%s)", client.Printable(bucket+"/"+key), humanSize(fi.Size())) + versionNote(res.VersionID), true, key}
 	}
 }
 
 // copyCmd copies s.srcBucket/s.srcKey to s.bucket/s.key; s3d moves no bytes.
 func copyCmd(ctx context.Context, c *client.Client, s submitMsg) tea.Cmd {
 	return func() tea.Msg {
-		if _, err := c.CopyObject(ctx, s.srcBucket, s.srcKey, s.bucket, s.key, s.replace, s.opts); err != nil {
+		s.opts.SourceVersion = s.srcVersion
+		res, err := c.CopyObject(ctx, s.srcBucket, s.srcKey, s.bucket, s.key, s.replace, s.opts)
+		if err != nil {
 			return errMsg{exists(ctx, c, s.bucket, s.key, err)}
 		}
-		return doneMsg{"copied to " + client.Printable(s.bucket+"/"+s.key), true, s.key}
+		return doneMsg{"copied to " + client.Printable(s.bucket+"/"+s.key) + versionNote(res.VersionID), true, s.key}
 	}
 }
 
@@ -247,21 +307,22 @@ func exists(ctx context.Context, c *client.Client, bucket, key string, err error
 	if e, ok := errors.AsType[*client.Error](err); !ok || e.Code != "PreconditionFailed" {
 		return err
 	}
-	if o, herr := c.HeadObject(ctx, bucket, key); herr == nil {
+	if o, herr := c.HeadObject(ctx, bucket, key, ""); herr == nil {
 		return existsErr{bucket + "/" + key, o.ETag}
 	}
 	return err
 }
 
-// downloadCmd saves the object in dir as the last part of its key; it refuses ".." or "a\b", and never overwrites.
-func downloadCmd(ctx context.Context, c *client.Client, bucket, key, dir string) tea.Cmd {
+// downloadCmd saves the object version in dir as the last part of its key; it refuses ".." or "a\b", and never overwrites.
+func downloadCmd(ctx context.Context, c *client.Client, bucket string, e entry, dir string) tea.Cmd {
+	key := e.key
 	return func() tea.Msg {
 		name := path.Base(key)
 		if !filepath.IsLocal(name) || strings.ContainsAny(name, `/\`) {
 			return errMsg{fmt.Errorf("%s is not a safe file name here", client.Printable(name))}
 		}
 		dst := filepath.Join(dir, name)
-		body, err := c.GetObject(ctx, bucket, key, "")
+		body, err := c.GetObject(ctx, bucket, key, client.GetOptions{VersionID: e.version})
 		if err != nil {
 			return errMsg{err}
 		}
@@ -282,18 +343,27 @@ func downloadCmd(ctx context.Context, c *client.Client, bucket, key, dir string)
 	}
 }
 
-// deleteCmd deletes an object, or a bucket when bucket is "" (the bucket list).
+// deleteCmd deletes an object or one of its versions, or a bucket when bucket is "" (the bucket list).
 func deleteCmd(ctx context.Context, c *client.Client, bucket string, e entry) tea.Cmd {
 	return func() tea.Msg {
-		var err error
+		name := client.Printable(e.name)
 		if bucket == "" {
-			err = c.DeleteBucket(ctx, e.key)
-		} else {
-			err = c.DeleteObject(ctx, bucket, e.key)
+			if err := c.DeleteBucket(ctx, e.key); err != nil {
+				return errMsg{err}
+			}
+			return doneMsg{text: "deleted " + name, reload: true}
 		}
-		if err != nil {
+		d, err := c.DeleteObject(ctx, bucket, e.key, e.version)
+		switch {
+		case err != nil:
 			return errMsg{err}
+		case e.version != "" && d.DeleteMarker:
+			return doneMsg{text: "deleted delete marker " + client.Printable(e.version) + " of " + name, reload: true, focus: e.key}
+		case e.version != "":
+			return doneMsg{text: "deleted version " + client.Printable(e.version) + " of " + name, reload: true, focus: e.key}
+		case d.DeleteMarker:
+			return doneMsg{text: "added delete marker " + client.Printable(d.VersionID) + " to " + name + ": press v to see its versions", reload: true}
 		}
-		return doneMsg{text: "deleted " + client.Printable(e.name), reload: true}
+		return doneMsg{text: "deleted " + name, reload: true}
 	}
 }

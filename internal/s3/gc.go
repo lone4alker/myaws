@@ -3,7 +3,6 @@ package s3
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"io/fs"
 
@@ -14,14 +13,6 @@ import (
 func addRef(tx *bolt.Tx, hash string) error {
 	refs := tx.Bucket(tableRefs)
 	return refs.Put([]byte(hash), binary.BigEndian.AppendUint64(nil, count(refs, []byte(hash))+1))
-}
-
-// store moves tb into the blob store, then links the row at k in table to it.
-func (s *service) store(ctx context.Context, tx *bolt.Tx, table, k []byte, tb tempBlob, row []byte) (bool, error) {
-	if err := s.blobs.place(ctx, tb); err != nil {
-		return false, err
-	}
-	return link(tx, table, k, tb.hash, row)
 }
 
 // link points the row at k in table to blob hash and releases its old blob; true means that blob went into tableGC.
@@ -42,9 +33,9 @@ func release(tx *bolt.Tx, table, k []byte) (bool, error) {
 	if v == nil {
 		return false, nil
 	}
-	var row objectRow
-	if err := json.Unmarshal(v, &row); err != nil {
-		return false, err
+	row, err := decodeRow(v)
+	if err != nil || row.Marker {
+		return false, err // a delete marker has no blob
 	}
 	refs, hash := tx.Bucket(tableRefs), []byte(row.Blob)
 	if n := count(refs, hash); n > 1 {
@@ -54,6 +45,15 @@ func release(tx *bolt.Tx, table, k []byte) (bool, error) {
 		return false, err
 	}
 	return true, tx.Bucket(tableGC).Put(hash, nil)
+}
+
+// removeRow deletes the row at k in table and counts one row less for its blob; a missing row is not an error.
+func removeRow(tx *bolt.Tx, table, k []byte) (bool, error) {
+	freed, err := release(tx, table, k)
+	if err != nil {
+		return false, err
+	}
+	return freed, tx.Bucket(table).Delete(k)
 }
 
 // count is the number of rows that use the blob hash.
